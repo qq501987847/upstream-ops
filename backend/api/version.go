@@ -50,7 +50,7 @@ func registerVersion(api *gin.RouterGroup, d *Deps) {
 }
 
 func buildVersionResponse(ctx context.Context, d *Deps, force bool) versionResponse {
-	app := config.AppConfig{Title: "UpstreamOps"}
+	app := config.AppConfig{Title: "中转上游监控"}
 	proxyCfg := config.ProxyConfig{}
 	if d != nil && d.Runtime != nil {
 		if cfg, err := config.LoadFile(d.Runtime.ConfigPath()); err == nil {

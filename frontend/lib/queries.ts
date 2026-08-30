@@ -1,6 +1,6 @@
 "use client"
 
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import { apiFetch } from "@/lib/api"
 import { useRefreshTick } from "@/lib/refresh-context"
 import type {
@@ -11,6 +11,7 @@ import type {
   ChannelPage,
   CostTrendPoint,
   DashboardSummary,
+  FinanceOverview,
   GatewayUsageStats,
   NotificationChannel,
   NotificationLogPage,
@@ -18,6 +19,7 @@ import type {
   RateSnapshot,
   SystemConfigResponse,
   UpstreamAnnouncementPage,
+  UpstreamMonitorOverview,
 } from "@/lib/api-types"
 
 export interface QueryState<T> {
@@ -134,6 +136,11 @@ export function useDashboardSummary() {
   return useApi<DashboardSummary>("/dashboard/summary")
 }
 
+export function useFinance(channelID?: number) {
+  const query = channelID == null ? "" : `?channel_id=${channelID}`
+  return useApi<FinanceOverview>(`/finance${query}`)
+}
+
 /** 本地自然日起止（RFC3339），用于网关用量「今日」统计 */
 function localDayRangeISO(day = new Date()): { from: string; to: string } {
   const start = new Date(day.getFullYear(), day.getMonth(), day.getDate(), 0, 0, 0, 0)
@@ -164,57 +171,38 @@ export function useChannels() {
   return useApi<Channel[]>("/channels")
 }
 
-export function useChannelsPage(page = 1, pageSize = 9) {
-  return useApi<ChannelPage>(`/channels?page=${page}&page_size=${pageSize}`)
+export function useUpstreamMonitors() {
+  return useApi<UpstreamMonitorOverview>("/upstream-monitors")
+}
+
+export function useChannelsPage(page = 1, pageSize = 9, enabled = true) {
+  return useApi<ChannelPage>(enabled ? `/channels?page=${page}&page_size=${pageSize}` : null)
 }
 
 export function useChannelRates(channelID: number | null) {
   return useApi<RateSnapshot[]>(channelID == null ? null : `/channels/${channelID}/rates`)
 }
 
-// useMultiChannelRates 把多个上游渠道的倍率分组拉回来合并去重，
-// 供订阅规则"多选渠道 + 指定分组"场景使用。复用 fetchShared 缓存，
-// 单渠道请求仍与 useChannelRates 共享，不会重复打接口。
-export function useMultiChannelRates(channelIDs: number[]) {
-  const [data, setData] = useState<RateSnapshot[] | null>(null)
-  const [loading, setLoading] = useState(false)
-  const [bump, setBump] = useState(0)
-  const refreshTick = useRefreshTick()
+// useChannelRatesMap 一次拉取多个渠道的倍率快照（键为渠道 ID 字符串）。
+// 首页渠道卡片用它替代逐卡请求，9 卡从 9 个请求降到 1 个。
+// ids 排序后拼进 URL，翻页时顺序稳定，可命中 fetchShared 去重。
+export function useChannelRatesMap(channelIDs: number[]) {
   const key = channelIDs.slice().sort((a, b) => a - b).join(",")
+  return useApi<Record<string, RateSnapshot[]>>(
+    key ? `/channels/rates?ids=${key}` : null,
+  )
+}
 
-  useEffect(() => {
-    if (channelIDs.length === 0) {
-      setData(null)
-      setLoading(false)
-      return
-    }
-    let cancelled = false
-    setLoading(true)
-    Promise.all(
-      channelIDs.map((id) =>
-        fetchShared<RateSnapshot[]>(
-          `/channels/${id}/rates`,
-          cacheKey(`/channels/${id}/rates`, refreshTick, bump),
-        ),
-      ),
-    )
-      .then((results) => {
-        if (cancelled) return
-        setData(results.flat())
-      })
-      .catch(() => {
-        if (!cancelled) setData(null)
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false)
-      })
-    return () => {
-      cancelled = true
-    }
-    // channelIDs 是数组引用，用排序后的 key 字符串做依赖避免每次渲染都触发
-  }, [key, refreshTick, bump])
-
-  return { data, loading, refetch: () => setBump((b) => b + 1) }
+// useMultiChannelRates 把多个上游渠道的倍率分组拉回来合并成扁平数组，
+// 供订阅规则"多选渠道 + 指定分组"和渠道分组页使用。
+// 内部走 useChannelRatesMap 的批量接口，N 个渠道也只有 1 个请求。
+export function useMultiChannelRates(channelIDs: number[]) {
+  const { data: grouped, loading, error, refetch } = useChannelRatesMap(channelIDs)
+  const data = useMemo(
+    () => (grouped ? Object.values(grouped).flat() : null),
+    [grouped],
+  )
+  return { data, loading, error, refetch }
 }
 
 export function useRateChanges(page = 1, pageSize = 20, channelID?: number) {

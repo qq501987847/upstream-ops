@@ -211,9 +211,20 @@ func (a *AdminService) SyncGroupModels(ctx context.Context, groupID uint, in Syn
 		return nil, err
 	}
 	existing := a.ParseModelsJSON(group.ModelsJSON)
+	// 模态设置是管理员对「公开模型」的策略，不是上游同步元数据。同步时按
+	// client-visible ID 回填，避免一次拉 /v1/models 悄悄重置视觉白名单。
+	visionByModel := make(map[string]bool, len(existing)+len(in.CustomModels))
+	for _, it := range existing {
+		visionByModel[it.ID] = it.VisionEnabled
+	}
+	for _, it := range in.CustomModels {
+		if strings.TrimSpace(it.ID) != "" {
+			visionByModel[strings.TrimSpace(it.ID)] = it.VisionEnabled
+		}
+	}
 	custom := make([]ModelListItem, 0)
 	customSeen := map[string]struct{}{}
-	appendCustom := func(id string) {
+	appendCustom := func(id string, visionEnabled bool) {
 		id = strings.TrimSpace(id)
 		if id == "" {
 			return
@@ -222,27 +233,28 @@ func (a *AdminService) SyncGroupModels(ctx context.Context, groupID uint, in Syn
 			return
 		}
 		customSeen[id] = struct{}{}
-		custom = append(custom, ModelListItem{ID: id, Source: "custom"})
+		custom = append(custom, ModelListItem{ID: id, Source: "custom", VisionEnabled: visionEnabled})
 	}
 	// 库内已保存的自定义
 	for _, it := range existing {
 		if it.Source == "custom" {
-			appendCustom(it.ID)
+			appendCustom(it.ID, it.VisionEnabled)
 		}
 	}
 	// 前端本地未保存的自定义（同步时一并保留，避免点同步冲掉）
 	for _, it := range in.CustomModels {
-		appendCustom(it.ID)
+		appendCustom(it.ID, it.VisionEnabled)
 	}
 	merged := make([]ModelListItem, 0, len(preview)+len(custom))
 	seen := map[string]struct{}{}
 	for _, p := range preview {
 		seen[p.ID] = struct{}{}
 		merged = append(merged, ModelListItem{
-			ID:         p.ID,
-			Source:     "sync",
-			ChannelIDs: p.ChannelIDs,
-			Sources:    p.Sources,
+			ID:            p.ID,
+			VisionEnabled: visionByModel[p.ID],
+			Source:        "sync",
+			ChannelIDs:    p.ChannelIDs,
+			Sources:       p.Sources,
 		})
 	}
 	for _, c := range custom {
@@ -272,6 +284,46 @@ func (a *AdminService) SyncGroupModels(ctx context.Context, groupID uint, in Syn
 		}
 	}
 	return res, nil
+}
+
+// DiscoverRouteModels 读取单条已保存路由的实际上游模型清单，不修改组模型列表或白名单。
+// 返回的 Models 是上游原始模型 ID，正好对应路由白名单的比较值。
+func (a *AdminService) DiscoverRouteModels(ctx context.Context, routeID uint) (*RouteModelDiscoveryResult, error) {
+	if routeID == 0 {
+		return nil, errors.New("route id is required")
+	}
+	if a.Routes == nil {
+		return nil, errors.New("routes storage unavailable")
+	}
+	route, err := a.Routes.FindByID(routeID)
+	if err != nil {
+		return nil, err
+	}
+	if a.Groups == nil {
+		return nil, errors.New("groups storage unavailable")
+	}
+	group, err := a.Groups.FindByID(route.GatewayGroupID)
+	if err != nil {
+		return nil, err
+	}
+
+	pull := a.pullRouteModels(ctx, group, *route)
+	result := &RouteModelDiscoveryResult{
+		RouteID:           pull.rr.RouteID,
+		SourceKind:        pull.rr.SourceKind,
+		ChannelID:         pull.rr.ChannelID,
+		ChannelName:       pull.rr.ChannelName,
+		GatewayProviderID: pull.rr.ProviderID,
+		ProviderName:      pull.rr.ProviderName,
+		Label:             pull.rr.Label,
+		Models:            uniqueModelIDs(pull.models),
+		OK:                pull.rr.OK,
+		Skipped:           pull.rr.Skipped,
+		Error:             pull.rr.Error,
+		SkipReason:        pull.rr.SkipReason,
+	}
+	result.ModelCount = len(result.Models)
+	return result, nil
 }
 
 // TestModelInput 模型可用性探测。

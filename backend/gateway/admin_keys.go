@@ -3,6 +3,7 @@ package gateway
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/bejix/upstream-ops/backend/storage"
@@ -22,6 +23,9 @@ func (a *AdminService) CreateKey(in CreateKeyInput) (*CreateKeyResult, error) {
 	}
 	if _, err := a.Keys.FindByName(name); err == nil {
 		return nil, errors.New("name already exists")
+	}
+	if err := validateKeyConcurrency(in.Concurrency); err != nil {
+		return nil, err
 	}
 	secret := strings.TrimSpace(in.CustomKey)
 	if secret == "" {
@@ -43,6 +47,7 @@ func (a *AdminService) CreateKey(in CreateKeyInput) (*CreateKeyResult, error) {
 		KeyCipher:       cipherText,
 		Status:          storage.GatewayKeyStatusActive,
 		Quota:           in.Quota,
+		Concurrency:     in.Concurrency,
 		IPWhitelistJSON: strings.TrimSpace(in.IPWhitelistJSON),
 		IPBlacklistJSON: strings.TrimSpace(in.IPBlacklistJSON),
 	}
@@ -78,6 +83,12 @@ func (a *AdminService) UpdateKey(id uint, in UpdateKeyInput) (*storage.GatewayKe
 	if in.Quota != nil {
 		item.Quota = *in.Quota
 	}
+	if in.Concurrency != nil {
+		if err := validateKeyConcurrency(*in.Concurrency); err != nil {
+			return nil, err
+		}
+		item.Concurrency = *in.Concurrency
+	}
 	if in.IPWhitelistJSON != nil {
 		item.IPWhitelistJSON = strings.TrimSpace(*in.IPWhitelistJSON)
 	}
@@ -91,6 +102,15 @@ func (a *AdminService) UpdateKey(id uint, in UpdateKeyInput) (*storage.GatewayKe
 		return nil, err
 	}
 	return item, nil
+}
+
+const maxGatewayKeyConcurrency = 10_000
+
+func validateKeyConcurrency(limit int) error {
+	if limit < 0 || limit > maxGatewayKeyConcurrency {
+		return fmt.Errorf("concurrency must be between 0 and %d", maxGatewayKeyConcurrency)
+	}
+	return nil
 }
 
 // DeleteKey 删除密钥。

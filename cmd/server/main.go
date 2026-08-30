@@ -54,6 +54,10 @@ func main() {
 		}
 		log.Info("config created", "path", resolvedConfigPath)
 	}
+	if err := cfg.ValidatePublicPortal(); err != nil {
+		log.Error("invalid public portal configuration", "err", err)
+		os.Exit(1)
+	}
 
 	cipher, err := crypto.NewCipher(cfg.Security.AppSecret)
 	if err != nil {
@@ -100,6 +104,7 @@ func main() {
 	notifies := storage.NewNotifications(db)
 	announcements := storage.NewUpstreamAnnouncements(db)
 	rates := storage.NewRates(db)
+	upstreamMonitorRateLinks := storage.NewUpstreamMonitorRateLinks(db)
 	monLogs := storage.NewMonitorLogs(db)
 	syncTargets := storage.NewUpstreamSyncTargets(db)
 	syncGroups := storage.NewUpstreamSyncTargetGroups(db)
@@ -107,12 +112,19 @@ func main() {
 	upstreamSyncAccounts := storage.NewUpstreamSyncAccounts(db)
 	managedSyncAccounts := storage.NewUpstreamSyncManagedAccounts(db)
 	syncLogs := storage.NewUpstreamSyncLogs(db)
+	syncHealth := storage.NewUpstreamSyncHealth(db)
 	gatewayGroups := storage.NewGatewayGroups(db)
 	gatewayKeys := storage.NewGatewayKeys(db)
 	gatewayRoutes := storage.NewGatewayRoutes(db)
 	gatewayProviders := storage.NewGatewayProviders(db)
 	gatewayUsage := storage.NewGatewayUsageLogs(db)
 	modelPrices := storage.NewModelPriceOverrides(db)
+	if inserted, seedErr := gateway.SeedDomesticPriceOverrides(modelPrices); seedErr != nil {
+		log.Warn("seed domestic gateway model prices failed", "err", seedErr)
+	} else if inserted > 0 {
+		log.Info("seeded domestic gateway model prices", "count", inserted, "currency", gateway.PricingCurrencyCNY)
+	}
+	finance := storage.NewFinance(db)
 
 	channelSvc := channel.NewService(channels, authSessions, captchas, rates, monLogs, cipher)
 	channelSvc.UpdateProxyConfig(cfg.Proxy)
@@ -136,8 +148,9 @@ func main() {
 	})
 	dispatcher.UpdateProxyConfig(cfg.Proxy)
 	monitorSvc := monitor.NewService(channels, announcements, rates, monLogs, channelSvc, dispatcher, log)
-	syncSvc := syncer.New(channels, rates, cipher, channelSvc, log, syncTargets, syncGroups, upstreamSyncGroups, upstreamSyncAccounts, managedSyncAccounts, syncLogs)
+	syncSvc := syncer.New(channels, rates, cipher, channelSvc, log, syncTargets, syncGroups, upstreamSyncGroups, upstreamSyncAccounts, managedSyncAccounts, syncLogs, syncHealth)
 	syncSvc.SetDispatcher(dispatcher)
+	syncSvc.SetUpstreamMonitorRateLinks(upstreamMonitorRateLinks)
 
 	schedulerFactory := func(scfg config.SchedulerConfig, pcfg config.ProxyConfig) *scheduler.Scheduler {
 		return scheduler.New(scfg, monitorSvc, monLogs, syncLogs, rates, notifies, announcements, captchas, cipher, syncSvc, gatewaySvc, pcfg, log)
@@ -191,6 +204,7 @@ func main() {
 		Notifies:      notifies,
 		Announcements: announcements,
 		Rates:         rates,
+		Finance:       finance,
 		MonLogs:       monLogs,
 		ChannelSvc:    channelSvc,
 		Monitor:       monitorSvc,

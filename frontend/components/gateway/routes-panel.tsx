@@ -1,8 +1,9 @@
 import { useState, type Dispatch, type SetStateAction } from "react"
-import { Check, ChevronDown, Play, Plus } from "lucide-react"
+import { Check, ChevronDown, Loader2, Play, Plus, RefreshCw } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent } from "@/components/ui/card"
+import { Checkbox } from "@/components/ui/checkbox"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import {
@@ -27,6 +28,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table"
+import { TableStateRow } from "@/components/table-state-row"
 import { formatRatio } from "@/lib/format"
 import type {
   GatewayProviderOption,
@@ -42,8 +44,10 @@ import {
   formatRate,
   hasRoutePauseError,
   isRouteTempPaused,
+  parseModelWhitelistJSON,
   routeAccountRate,
   routeSourceKind,
+  serializeModelWhitelistJSON,
   sourceGroupOptionValue,
   sourceGroupSelectValue,
 } from "./gateway-utils"
@@ -186,6 +190,139 @@ function RouteUserAgentSelect({
   )
 }
 
+function RouteModelWhitelistSelect({
+  value,
+  modelOptions,
+  discoveredModels,
+  routeID,
+  discovering,
+  onDiscover,
+  onChange,
+}: {
+  value: string
+  modelOptions: string[]
+  discoveredModels?: string[]
+  routeID?: number
+  discovering?: boolean
+  onDiscover?: (routeID: number) => Promise<string[]>
+  onChange: (value: string) => void
+}) {
+  const [open, setOpen] = useState(false)
+  const selected = parseModelWhitelistJSON(value)
+  const options = Array.from(
+    new Set([...modelOptions, ...(discoveredModels ?? []), ...selected]),
+  )
+  const update = (next: string[]) =>
+    onChange(serializeModelWhitelistJSON(Array.from(new Set(next))))
+  const label = selected.length
+    ? `${selected.slice(0, 2).join(", ")}${selected.length > 2 ? ` +${selected.length - 2}` : ""}`
+    : "全部模型"
+
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger asChild>
+        <button
+          type="button"
+          className={cn(
+            "border-input bg-transparent shadow-xs dark:bg-input/30 dark:hover:bg-input/50",
+            "focus-visible:border-ring focus-visible:ring-ring/50",
+            "flex h-9 min-w-40 max-w-56 items-center justify-between gap-1 rounded-md border px-3 py-2 text-sm whitespace-nowrap outline-none focus-visible:ring-[3px]",
+          )}
+          title={selected.length ? selected.join(", ") : "全部模型"}
+        >
+          <span className="truncate text-left">
+            {label}
+          </span>
+          <ChevronDown className="size-4 shrink-0 opacity-50" />
+        </button>
+      </PopoverTrigger>
+      <PopoverContent align="start" className="w-80 p-3">
+        <div className="flex items-center justify-between gap-2">
+          <div>
+            <p className="text-sm font-medium">路由模型白名单</p>
+            <p className="text-[11px] leading-4 text-muted-foreground">
+              空白表示全部模型；只影响该路由，不改变客户端模型名。
+            </p>
+          </div>
+          <div className="flex shrink-0 items-center gap-1">
+            {routeID != null && onDiscover ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-7 gap-1 px-2 text-xs"
+                disabled={discovering}
+                title="读取该路由实际上游的 /v1/models，并追加到白名单"
+                onClick={async () => {
+                  if (discovering) return
+                  const models = await onDiscover(routeID)
+                  if (models.length > 0) update([...selected, ...models])
+                }}
+              >
+                {discovering ? (
+                  <Loader2 className="size-3 animate-spin" />
+                ) : (
+                  <RefreshCw className="size-3" />
+                )}
+                获取并加入
+              </Button>
+            ) : null}
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              className="h-7 px-2 text-xs"
+              onClick={() => update([])}
+            >
+              清空
+            </Button>
+          </div>
+        </div>
+        <p className="mt-1 text-[11px] leading-4 text-muted-foreground">
+          白名单填写实际发给上游的模型 ID；按钮会读取 /v1/models 并追加，不覆盖已有项。
+        </p>
+        <Input
+          className="mt-2 h-8 text-xs"
+          value={selected.join(", ")}
+          placeholder="模型名，逗号分隔"
+          onChange={(e) => update(parseModelWhitelistJSON(e.target.value))}
+        />
+        {options.length > 0 ? (
+          <div className="mt-2 max-h-52 space-y-1 overflow-y-auto border-t border-border pt-2">
+            {options.map((model) => {
+              const checked = selected.includes(model)
+              return (
+                <label
+                  key={model}
+                  className="flex cursor-pointer items-center gap-2 rounded-sm px-1 py-1 text-xs hover:bg-accent"
+                >
+                  <Checkbox
+                    checked={checked}
+                    onCheckedChange={(next) => {
+                      update(
+                        next
+                          ? [...selected, model]
+                          : selected.filter((item) => item !== model),
+                      )
+                    }}
+                  />
+                  <span className="min-w-0 truncate" title={model}>
+                    {model}
+                  </span>
+                </label>
+              )
+            })}
+          </div>
+        ) : (
+          <p className="mt-2 border-t border-border pt-2 text-xs text-muted-foreground">
+            组内还没有模型清单，可直接在上方输入模型名。
+          </p>
+        )}
+      </PopoverContent>
+    </Popover>
+  )
+}
+
 type RoutesPanelProps = {
   busy: boolean
   rateSort: string
@@ -198,9 +335,13 @@ type RoutesPanelProps = {
   sortedRouteRows: SortedRouteRow[]
   channelList: ChannelOption[]
   providerOptions: GatewayProviderOption[]
+  modelOptions: string[]
+  routeModelsByID: Record<number, string[]>
+  routeModelsLoading: number | null
   sourceGroupsByChannel: Record<number, RateSnapshot[]>
   onLoadSourceGroups: (channelID: number) => void
   onLoadProviderOptions: () => void
+  onDiscoverRouteModels: (routeID: number) => Promise<string[]>
   onSaveRoutes: () => void
   onEnsureKeys: () => void
   onClearRoutePause: (routeID?: number) => void
@@ -218,9 +359,13 @@ export function RoutesPanel({
   sortedRouteRows,
   channelList,
   providerOptions,
+  modelOptions,
+  routeModelsByID,
+  routeModelsLoading,
   sourceGroupsByChannel,
   onLoadSourceGroups,
   onLoadProviderOptions,
+  onDiscoverRouteModels,
   onSaveRoutes,
   onEnsureKeys,
   onClearRoutePause,
@@ -301,6 +446,7 @@ export function RoutesPanel({
             <TableHead>类型</TableHead>
             <TableHead>来源</TableHead>
             <TableHead>源分组</TableHead>
+            <TableHead>模型白名单</TableHead>
             <TableHead>上游协议</TableHead>
             <TableHead>User-Agent</TableHead>
             <TableHead>权重</TableHead>
@@ -519,6 +665,27 @@ export function RoutesPanel({
                     </SelectContent>
                   </Select>
                   )}
+                </TableCell>
+                <TableCell>
+                  <RouteModelWhitelistSelect
+                    value={r.model_whitelist ?? ""}
+                    modelOptions={modelOptions}
+                    discoveredModels={
+                      r.id != null ? routeModelsByID[r.id] ?? [] : []
+                    }
+                    routeID={r.id}
+                    discovering={
+                      r.id != null && routeModelsLoading === r.id
+                    }
+                    onDiscover={onDiscoverRouteModels}
+                    onChange={(value) => {
+                      setRouteDrafts((prev) => {
+                        const next = [...prev]
+                        next[idx] = { ...next[idx], model_whitelist: value }
+                        return next
+                      })
+                    }}
+                  />
                 </TableCell>
                 <TableCell>
                   <Select
@@ -741,11 +908,9 @@ export function RoutesPanel({
             )
           })}
           {routeDrafts.length === 0 && (
-            <TableRow>
-              <TableCell colSpan={11} className="text-center text-muted-foreground">
-                添加路由后保存。监控渠道需「确保上游密钥」；直连渠道使用已配置的 Key
-              </TableCell>
-            </TableRow>
+            <TableStateRow colSpan={12} variant="empty">
+              添加路由后保存。监控渠道需「确保上游密钥」；直连渠道使用已配置的 Key
+            </TableStateRow>
           )}
         </TableBody>
       </Table>

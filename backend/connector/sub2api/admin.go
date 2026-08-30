@@ -1,15 +1,20 @@
 package sub2api
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/bejix/upstream-ops/backend/connector"
+	"github.com/go-resty/resty/v2"
 )
 
 // AdminClient 只封装 Sub2API 管理员接口，使用 x-api-key 鉴权。
@@ -48,25 +53,29 @@ type AdminProxy struct {
 }
 
 type AdminAccount struct {
-	ID             int64          `json:"id"`
-	Name           string         `json:"name"`
-	Platform       string         `json:"platform"`
-	Type           string         `json:"type"`
-	Status         string         `json:"status"`
-	Schedulable    bool           `json:"schedulable,omitempty"`
-	Notes          string         `json:"notes"`
-	ProxyID        *int64         `json:"proxy_id,omitempty"`
-	Concurrency    int            `json:"concurrency"`
-	Priority       int            `json:"priority"`
-	RateMultiplier float64        `json:"rate_multiplier"`
-	LoadFactor     float64        `json:"load_factor"`
-	GroupIDs       []int64        `json:"group_ids"`
-	Credentials    map[string]any `json:"credentials"`
+	ID             int64   `json:"id"`
+	Name           string  `json:"name"`
+	Platform       string  `json:"platform"`
+	Type           string  `json:"type"`
+	Status         string  `json:"status"`
+	Schedulable    bool    `json:"schedulable,omitempty"`
+	Notes          string  `json:"notes"`
+	ProxyID        *int64  `json:"proxy_id,omitempty"`
+	Concurrency    int     `json:"concurrency"`
+	Priority       int     `json:"priority"`
+	RateMultiplier float64 `json:"rate_multiplier"`
+	// LoadFactor is optional. When unset, Sub2API uses Concurrency as the
+	// account's load capacity. A zero value in an update clears an old override.
+	LoadFactor  *int           `json:"load_factor,omitempty"`
+	GroupIDs    []int64        `json:"group_ids"`
+	Credentials map[string]any `json:"credentials"`
 }
 
 type AdminAccountTestResult struct {
-	Model        string
-	ResponseText string
+	Model               string
+	ResponseText        string
+	FirstContentLatency time.Duration
+	TotalLatency        time.Duration
 }
 
 func (a *AdminClient) Ping(ctx context.Context, t AdminTarget) error {
@@ -138,6 +147,66 @@ func (a *AdminClient) FindGroupByName(ctx context.Context, t AdminTarget, name s
 	return nil, nil
 }
 
+// UpdateGroup 更新目标 Sub2API 分组。读取时兼容 ratio / rate_multiplier，写入按
+// Sub2API UpdateGroupRequest 的正式字段 rate_multiplier 发送。
+func (a *AdminClient) UpdateGroup(ctx context.Context, t AdminTarget, id int64, req AdminGroup) (*AdminGroup, error) {
+	rateMultiplier := req.RateMultiplier
+	if req.Ratio > 0 {
+		rateMultiplier = req.Ratio
+	}
+	description := req.Description
+	body, err := json.Marshal(struct {
+		Name           string   `json:"name,omitempty"`
+		Description    *string  `json:"description,omitempty"`
+		Platform       string   `json:"platform,omitempty"`
+		RateMultiplier *float64 `json:"rate_multiplier,omitempty"`
+		Status         string   `json:"status,omitempty"`
+	}{
+		Name:           req.Name,
+		Description:    &description,
+		Platform:       req.Platform,
+		RateMultiplier: &rateMultiplier,
+		Status:         req.Status,
+	})
+	if err != nil {
+		return nil, err
+	}
+	resp, err := a.client.http.R().
+		SetContext(ctx).
+		SetHeader("Content-Type", "application/json").
+		SetHeader("x-api-key", t.APIKey).
+		SetBody(body).
+		Put(strings.TrimRight(t.BaseURL, "/") + "/api/v1/admin/groups/" + strconv.FormatInt(id, 10))
+	if err != nil {
+		return nil, err
+	}
+	if resp.IsError() {
+		return nil, fmt.Errorf("update admin group: %w", connector.HTTPStatusError(resp.StatusCode(), resp.Body()))
+	}
+	var wrapped struct {
+		Code    int        `json:"code"`
+		Message string     `json:"message"`
+		Data    AdminGroup `json:"data"`
+	}
+	if err := json.Unmarshal(resp.Body(), &wrapped); err == nil && (wrapped.Data.ID != 0 || wrapped.Code != 0) {
+		if wrapped.Code != 0 {
+			return nil, errors.New(strings.TrimSpace(wrapped.Message))
+		}
+		if wrapped.Data.Ratio == 0 && wrapped.Data.RateMultiplier != 0 {
+			wrapped.Data.Ratio = wrapped.Data.RateMultiplier
+		}
+		return &wrapped.Data, nil
+	}
+	var out AdminGroup
+	if err := json.Unmarshal(resp.Body(), &out); err != nil {
+		return nil, fmt.Errorf("decode admin group: %w", err)
+	}
+	if out.Ratio == 0 && out.RateMultiplier != 0 {
+		out.Ratio = out.RateMultiplier
+	}
+	return &out, nil
+}
+
 func (a *AdminClient) FindAccountByName(ctx context.Context, t AdminTarget, name string) (*AdminAccount, error) {
 	items, err := a.ListAccounts(ctx, t, 1, 100)
 	if err != nil {
@@ -178,18 +247,30 @@ func (a *AdminClient) CreateAccount(ctx context.Context, t AdminTarget, req Admi
 
 func (a *AdminClient) UpdateAccount(ctx context.Context, t AdminTarget, id int64, req AdminAccount) (*AdminAccount, error) {
 	req.Status = adminAccountStatusForUpdate(req.Status)
-	body, err := json.Marshal(req)
+	body, err := adminAccountUpdateBody(req)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := a.client.http.R().
-		SetContext(ctx).
-		SetHeader("Content-Type", "application/json").
-		SetHeader("x-api-key", t.APIKey).
-		SetBody(body).
-		Put(strings.TrimRight(t.BaseURL, "/") + "/api/v1/admin/accounts/" + strconv.FormatInt(id, 10))
+	// Sync-managed accounts deliberately leave load_factor unset so the remote
+	// scheduler bases load percentage on concurrency. Send 0 on update to clear
+	// overrides written by older sync versions; Sub2API treats it as unset.
+	if req.LoadFactor == nil {
+		body["load_factor"] = 0
+	}
+	url := strings.TrimRight(t.BaseURL, "/") + "/api/v1/admin/accounts/" + strconv.FormatInt(id, 10)
+	resp, err := a.putAdminAccount(ctx, t, url, body)
 	if err != nil {
 		return nil, err
+	}
+	if resp.StatusCode() == http.StatusConflict && isUpstreamManagedRateConflict(resp.Body()) {
+		// Newer Sub2API versions reject rate_multiplier while the account's own
+		// upstream billing-rate sync owns that field. Preserve its remote value
+		// while still applying name, priority, credentials, groups and notes.
+		delete(body, "rate_multiplier")
+		resp, err = a.putAdminAccount(ctx, t, url, body)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if resp.IsError() {
 		return nil, fmt.Errorf("update admin account: %w", connector.HTTPStatusError(resp.StatusCode(), resp.Body()))
@@ -199,6 +280,33 @@ func (a *AdminClient) UpdateAccount(ctx context.Context, t AdminTarget, id int64
 		return nil, err
 	}
 	return out, nil
+}
+
+func adminAccountUpdateBody(req AdminAccount) (map[string]any, error) {
+	raw, err := json.Marshal(req)
+	if err != nil {
+		return nil, err
+	}
+	var body map[string]any
+	if err := json.Unmarshal(raw, &body); err != nil {
+		return nil, err
+	}
+	return body, nil
+}
+
+func (a *AdminClient) putAdminAccount(ctx context.Context, t AdminTarget, url string, body map[string]any) (*resty.Response, error) {
+	return a.client.http.R().
+		SetContext(ctx).
+		SetHeader("Content-Type", "application/json").
+		SetHeader("x-api-key", t.APIKey).
+		SetBody(body).
+		Put(url)
+}
+
+func isUpstreamManagedRateConflict(body []byte) bool {
+	message := strings.ToLower(string(body))
+	return strings.Contains(message, "rate multiplier cannot be changed") &&
+		strings.Contains(message, "upstream billing rate sync is enabled")
 }
 
 func (a *AdminClient) SetAccountSchedulable(ctx context.Context, t AdminTarget, id int64, schedulable bool) (*AdminAccount, error) {
@@ -269,6 +377,16 @@ func (a *AdminClient) ListAccountModels(ctx context.Context, t AdminTarget, id i
 }
 
 func (a *AdminClient) TestAccount(ctx context.Context, t AdminTarget, id int64, modelID string) (*AdminAccountTestResult, error) {
+	return a.testAccount(ctx, t, id, modelID, 0)
+}
+
+// ProbeAccount 运行一次账号测试，并在首个 content SSE 事件前施加独立超时。
+// 它不把整个测试的耗时误当作首字延迟：一旦已收到内容，首字计时器立刻停止。
+func (a *AdminClient) ProbeAccount(ctx context.Context, t AdminTarget, id int64, modelID string, firstContentTimeout time.Duration) (*AdminAccountTestResult, error) {
+	return a.testAccount(ctx, t, id, modelID, firstContentTimeout)
+}
+
+func (a *AdminClient) testAccount(ctx context.Context, t AdminTarget, id int64, modelID string, firstContentTimeout time.Duration) (*AdminAccountTestResult, error) {
 	payload := map[string]string{}
 	if strings.TrimSpace(modelID) != "" {
 		payload["model_id"] = strings.TrimSpace(modelID)
@@ -277,28 +395,56 @@ func (a *AdminClient) TestAccount(ctx context.Context, t AdminTarget, id int64, 
 	if err != nil {
 		return nil, err
 	}
+	startedAt := time.Now()
+	requestCtx := ctx
+	var cancelFirst context.CancelFunc
+	var firstTimer *time.Timer
+	if firstContentTimeout > 0 {
+		requestCtx, cancelFirst = context.WithCancel(ctx)
+		firstTimer = time.AfterFunc(firstContentTimeout, cancelFirst)
+		defer func() {
+			if firstTimer != nil {
+				firstTimer.Stop()
+			}
+			cancelFirst()
+		}()
+	}
 	resp, err := a.client.http.R().
-		SetContext(ctx).
+		SetContext(requestCtx).
 		SetHeader("Content-Type", "application/json").
 		SetHeader("Accept", "text/event-stream").
 		SetHeader("x-api-key", t.APIKey).
 		SetBody(body).
+		SetDoNotParseResponse(true).
 		Post(strings.TrimRight(t.BaseURL, "/") + "/api/v1/admin/accounts/" + strconv.FormatInt(id, 10) + "/test")
 	if err != nil {
 		return nil, err
 	}
-	if resp.IsError() {
-		return nil, fmt.Errorf("test admin account: %w", connector.HTTPStatusError(resp.StatusCode(), resp.Body()))
+	rawBody := resp.RawBody()
+	if rawBody == nil {
+		return nil, errors.New("test admin account: empty response body")
 	}
-	return decodeAdminAccountTest(resp.Body())
+	defer rawBody.Close()
+	if resp.IsError() {
+		responseBody, _ := io.ReadAll(io.LimitReader(rawBody, 64<<10))
+		return nil, fmt.Errorf("test admin account: %w", connector.HTTPStatusError(resp.StatusCode(), responseBody))
+	}
+	return decodeAdminAccountTestStream(rawBody, startedAt, firstTimer)
 }
 
 func decodeAdminAccountTest(body []byte) (*AdminAccountTestResult, error) {
+	return decodeAdminAccountTestStream(strings.NewReader(string(body)), time.Now(), nil)
+}
+
+func decodeAdminAccountTestStream(body io.Reader, startedAt time.Time, firstTimer *time.Timer) (*AdminAccountTestResult, error) {
 	var result AdminAccountTestResult
 	var completed bool
 	var texts []string
-	for _, line := range strings.Split(string(body), "\n") {
-		line = strings.TrimSpace(line)
+	scanner := bufio.NewScanner(body)
+	// 测试接口的单个 SSE 事件一般很小，但仍允许服务端返回较长状态文本。
+	scanner.Buffer(make([]byte, 1024), 1<<20)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
 		if !strings.HasPrefix(line, "data:") {
 			continue
 		}
@@ -320,9 +466,16 @@ func decodeAdminAccountTest(body []byte) (*AdminAccountTestResult, error) {
 			if event.Text != "" {
 				texts = append(texts, event.Text)
 			}
+			if event.Type == "content" && result.FirstContentLatency == 0 {
+				result.FirstContentLatency = time.Since(startedAt)
+				if firstTimer != nil {
+					firstTimer.Stop()
+				}
+			}
 		case "error":
 			if strings.TrimSpace(event.Error) != "" {
 				result.ResponseText = strings.Join(texts, "")
+				result.TotalLatency = time.Since(startedAt)
 				return &result, errors.New(strings.TrimSpace(event.Error))
 			}
 		case "test_complete":
@@ -334,6 +487,10 @@ func decodeAdminAccountTest(body []byte) (*AdminAccountTestResult, error) {
 		}
 	}
 	result.ResponseText = strings.Join(texts, "")
+	result.TotalLatency = time.Since(startedAt)
+	if err := scanner.Err(); err != nil {
+		return &result, err
+	}
 	if !completed {
 		return &result, errors.New("test did not complete")
 	}

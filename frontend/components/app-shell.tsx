@@ -1,31 +1,33 @@
 "use client"
 
+import { Suspense } from "react"
 import { Outlet } from "react-router-dom"
-import { MonitorHeader } from "@/components/monitor/monitor-header"
-import { DockBar } from "@/components/monitor/dock-bar"
+import { AppSidebar } from "@/components/app-sidebar"
+import { AppTopbar } from "@/components/app-topbar"
+import { SidebarInset, SidebarProvider } from "@/components/ui/sidebar"
 
 /**
- * AppShell 是所有路由共享的外壳：顶部 header + 中间 Outlet（+ 可选底部 dock）。
- *
- * 当前 Dock 暂时隐藏 —— 单用户 / 少量数据下单页布局比拆页好。
- * 把 SHOW_DOCK 改成 true 即可恢复底部导航 + 路由跳转。
+ * AppShell：左侧导航 + 右侧内容区（顶栏操作 + 页面 Outlet）。
+ * 页面走路由级懒加载，Suspense 只兜内容区，切页时侧边栏 / 顶栏保持不动。
  */
-const SHOW_DOCK = false
-
 export function AppShell() {
   return (
-    <div className="min-h-screen bg-background">
-      <MonitorHeader />
-      <main
-        className={
-          SHOW_DOCK
-            ? "mx-auto max-w-[120rem] space-y-4 px-3 py-3 pb-24 sm:space-y-5 sm:px-6 sm:py-5 lg:px-8"
-            : "mx-auto max-w-[120rem] space-y-4 px-3 py-3 sm:space-y-5 sm:px-6 sm:py-5 lg:px-8"
-        }
-      >
-        <Outlet />
-      </main>
-      {SHOW_DOCK ? <DockBar /> : null}
-    </div>
+    <SidebarProvider className="ops-shell">
+      <AppSidebar />
+      <SidebarInset className="ops-content">
+        <AppTopbar />
+        <div className="ops-content-inner mx-auto w-full max-w-[120rem] flex-1 space-y-5 px-3 py-4 sm:space-y-6 sm:px-6 sm:py-6 lg:px-8 lg:py-8">
+          <Suspense
+            fallback={
+              <div className="flex min-h-64 items-center justify-center text-sm text-muted-foreground">
+                {"加载中…"}
+              </div>
+            }
+          >
+            <Outlet />
+          </Suspense>
+        </div>
+      </SidebarInset>
+    </SidebarProvider>
   )
 }

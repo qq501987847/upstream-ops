@@ -31,10 +31,11 @@ func (svc *Service) ParseModelsJSON(raw string) []ModelListItem {
 			src = "sync"
 		}
 		item := ModelListItem{
-			ID:         id,
-			Source:     src,
-			ChannelIDs: it.ChannelIDs,
-			Sources:    svc.normalizeModelSources(it.Sources, it.ChannelIDs),
+			ID:            id,
+			VisionEnabled: it.VisionEnabled,
+			Source:        src,
+			ChannelIDs:    it.ChannelIDs,
+			Sources:       svc.normalizeModelSources(it.Sources, it.ChannelIDs),
 		}
 		if len(item.ChannelIDs) == 0 && len(item.Sources) > 0 {
 			item.ChannelIDs = svc.channelIDsFromSources(item.Sources)

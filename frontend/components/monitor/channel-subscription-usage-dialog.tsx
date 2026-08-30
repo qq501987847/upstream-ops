@@ -1,6 +1,6 @@
 "use client"
 
-import { useEffect, useState } from "react"
+import { useEffect, useMemo, useState } from "react"
 import { Loader2, RefreshCw } from "lucide-react"
 import {
   Dialog,
@@ -179,28 +179,19 @@ export function ChannelSubscriptionUsageSummary({ channel }: { channel: Channel 
 export function ChannelSubscriptionUsageMetricTiles({ channel }: { channel: Channel }) {
   const supported = channel.type === "sub2api"
   const enabled = supported && !!channel.subscription_enabled
-  const [loading, setLoading] = useState(false)
-  const [usage, setUsage] = useState<ChannelSubscriptionUsageInfo | null>(null)
   const [dialogOpen, setDialogOpen] = useState(false)
 
-  useEffect(() => {
-    if (!enabled) return
-    let cancelled = false
-    setLoading(true)
-    apiFetch<unknown>(`/channels/${channel.id}/subscription-usage`)
-      .then((data) => {
-        if (!cancelled) setUsage(normalizeSubscriptionUsageInfo(data))
-      })
-      .catch(() => {
-        if (!cancelled) setUsage(null)
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false)
-      })
-    return () => {
-      cancelled = true
+  // 读后台采集写入的缓存（余额扫描周期更新），不再挂载即实时请求上游：
+  // 渠道一多，进一次首页就并发打一排上游站点，正是触发 CF 挑战的流量形态。
+  // 点"用量"打开对话框时仍然实时拉取，且后端会顺手刷新这份缓存。
+  const usage = useMemo<ChannelSubscriptionUsageInfo | null>(() => {
+    if (!enabled || !channel.last_subscription_usage) return null
+    try {
+      return normalizeSubscriptionUsageInfo(JSON.parse(channel.last_subscription_usage))
+    } catch {
+      return null
     }
-  }, [channel.id, enabled])
+  }, [enabled, channel.last_subscription_usage])
 
   const items = usage?.items ?? []
   const stats = [
@@ -212,15 +203,20 @@ export function ChannelSubscriptionUsageMetricTiles({ channel }: { channel: Chan
     if (!current || item.value.remaining_percent < current.remaining_percent) return item.value
     return current
   }, null)
-  const subscriptionText = !supported ? "不支持" : !enabled ? "未启用" : loading && !usage ? "加载中" : `${items.length} 个`
-  const usageText = !supported || !enabled ? "—" : loading && !usage ? "加载中" : lowest ? `${decimal(lowest.remaining_percent, 0)}%` : "不限"
+  const subscriptionText = !supported ? "不支持" : !enabled ? "未启用" : usage == null ? "待采集" : `${items.length} 个`
+  const usageText = !supported || !enabled ? "—" : usage == null ? "待采集" : lowest ? `${decimal(lowest.remaining_percent, 0)}%` : "不限"
   const hasSubscriptions = items.length > 0
 
   return (
     <>
       <div className="col-span-2 flex h-16 min-w-0 flex-col justify-between rounded-md border border-border bg-muted/20 px-2.5 py-2">
         <div className="flex items-center">
-          <span className="text-[10px] leading-none text-muted-foreground">订阅 / {subscriptionText}</span>
+          <span
+            className="text-[10px] leading-none text-muted-foreground"
+            title={channel.last_subscription_usage_at ? `采集于 ${dateTime(channel.last_subscription_usage_at)}` : undefined}
+          >
+            订阅 / {subscriptionText}
+          </span>
         </div>
         <div className="grid grid-cols-4 gap-1.5">
           {stats.length ? (
@@ -251,7 +247,7 @@ export function ChannelSubscriptionUsageMetricTiles({ channel }: { channel: Chan
           ) : (
             <>
               <span className="col-span-3 truncate text-[10px] text-muted-foreground">
-                {enabled && !loading && !hasSubscriptions ? "未订阅" : enabled ? `订阅用量 ${usageText}` : "订阅用量未启用"}
+                {enabled && usage != null && !hasSubscriptions ? "未订阅" : enabled ? `订阅用量 ${usageText}` : "订阅用量未启用"}
               </span>
               <Button
                 type="button"

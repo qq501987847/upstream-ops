@@ -763,7 +763,7 @@ func convertAnthropicToolsToResponses(tools []any) []any {
 			"type":        "function",
 			"name":        name,
 			"description": t["description"],
-			"parameters":   normalizeToolParameters(t["input_schema"]),
+			"parameters":  normalizeToolParameters(t["input_schema"]),
 			"strict":      false,
 		}
 		asChat = append(asChat, item)

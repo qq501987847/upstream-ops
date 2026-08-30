@@ -13,9 +13,113 @@ import (
 	"github.com/bejix/upstream-ops/backend/config"
 	"github.com/bejix/upstream-ops/backend/connector"
 	_ "github.com/bejix/upstream-ops/backend/connector/newapi"
+	_ "github.com/bejix/upstream-ops/backend/connector/sub2api"
 	"github.com/bejix/upstream-ops/backend/crypto"
 	"github.com/bejix/upstream-ops/backend/storage"
 )
+
+func TestLoginRetriesWithSolvedTencentCaptcha(t *testing.T) {
+	svc, cipher := testService(t)
+	var loginCalls int
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/settings/public":
+			_, _ = w.Write([]byte(`{"code":0,"data":{"turnstile_enabled":false,"tencent_captcha_enabled":true,"tencent_captcha_app_id":"191200979"}}`))
+		case "/api/v1/auth/login":
+			loginCalls++
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Fatalf("decode login: %v", err)
+			}
+			if body["tencent_captcha_ticket"] != "ticket-1" || body["tencent_captcha_randstr"] != "@ABC" {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"message":"tencent captcha verification failed"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"code":0,"data":{"access_token":"access-1","refresh_token":"refresh-1","expires_in":3600}}`))
+		case "/api/v1/auth/me":
+			_, _ = w.Write([]byte(`{"code":0,"data":{"id":1}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(upstream.Close)
+
+	captchaServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/createTask":
+			_, _ = w.Write([]byte(`{"errorId":0,"taskId":"42"}`))
+		case "/getTaskResult":
+			_, _ = w.Write([]byte(`{"errorId":0,"status":"ready","solution":{"ticket":"ticket-1","randstr":"@ABC"}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(captchaServer.Close)
+
+	apiKeyCipher, err := cipher.Encrypt("captcha-key")
+	if err != nil {
+		t.Fatalf("encrypt captcha key: %v", err)
+	}
+	captchaConfig := &storage.CaptchaConfig{Name: "2captcha", Type: storage.CaptchaTwoCaptcha, APIKeyCipher: apiKeyCipher, Endpoint: captchaServer.URL, Enabled: true}
+	if err := svc.Captchas.Create(captchaConfig); err != nil {
+		t.Fatalf("create captcha config: %v", err)
+	}
+	passwordCipher, err := cipher.Encrypt("secret")
+	if err != nil {
+		t.Fatalf("encrypt password: %v", err)
+	}
+	channel := &storage.Channel{Name: "tencent", Type: storage.ChannelTypeSub2API, SiteURL: upstream.URL, Username: "user@example.com", PasswordCipher: passwordCipher, CredentialMode: storage.CredentialModePassword, CaptchaConfigID: &captchaConfig.ID, MonitorEnabled: true}
+	if err := svc.Channels.Create(channel); err != nil {
+		t.Fatalf("create channel: %v", err)
+	}
+	resolved, err := svc.Resolve(context.Background(), channel)
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	results := make(chan *connector.AuthSession, 2)
+	errs := make(chan error, 2)
+	for range 2 {
+		go func() {
+			conn, connErr := connector.For(connector.TypeSub2API)
+			if connErr != nil {
+				errs <- connErr
+				return
+			}
+			cleanup := svc.ConfigureConnector(conn, resolved)
+			defer cleanup()
+			session, loginErr := svc.EnsureSession(context.Background(), channel, resolved, conn)
+			if loginErr != nil {
+				errs <- loginErr
+				return
+			}
+			results <- session
+		}()
+	}
+	for range 2 {
+		select {
+		case err := <-errs:
+			t.Fatalf("login: %v", err)
+		case session := <-results:
+			if session.AccessToken != "access-1" || session.RefreshToken != "refresh-1" {
+				t.Fatalf("session = %#v", session)
+			}
+		}
+	}
+	if loginCalls != 2 {
+		t.Fatalf("login calls = %d, want one failed request plus one captcha retry", loginCalls)
+	}
+}
+
+func TestPublicSettingsURLUsesAPIEndpoint(t *testing.T) {
+	apiURL := "https://mdkj.lol/"
+	if got := publicSettingsURL(connector.TypeSub2API, apiURL); got != "https://mdkj.lol/api/v1/settings/public" {
+		t.Fatalf("sub2api settings URL = %q", got)
+	}
+	if got := publicSettingsURL(connector.TypeNewAPI, apiURL); got != "https://mdkj.lol/api/status" {
+		t.Fatalf("newapi settings URL = %q", got)
+	}
+}
 
 type fakeHTTPConfigConnector struct {
 	cfg connector.HTTPConfig
@@ -78,6 +182,7 @@ func TestResolveAppliesProxyOnlyWhenEnabled(t *testing.T) {
 		Name:           "with-proxy",
 		Type:           storage.ChannelTypeNewAPI,
 		SiteURL:        "https://example.com",
+		APIBaseURL:     "https://api.example.com",
 		Username:       "u",
 		PasswordCipher: enc,
 		ProxyEnabled:   true,
@@ -88,6 +193,9 @@ func TestResolveAppliesProxyOnlyWhenEnabled(t *testing.T) {
 	}
 	if resolved.ProxyURL != "socks5://u:p@127.0.0.1:1080" {
 		t.Fatalf("proxy url = %q", resolved.ProxyURL)
+	}
+	if resolved.APIURL() != "https://api.example.com" {
+		t.Fatalf("api url = %q", resolved.APIURL())
 	}
 
 	withoutProxy := *withProxy
@@ -257,6 +365,71 @@ func TestPersistTokenCredentialStoresSub2APIRefreshToken(t *testing.T) {
 	}
 	if cred.RefreshToken != "new-refresh" {
 		t.Fatalf("refresh token = %q, want new-refresh", cred.RefreshToken)
+	}
+}
+
+func TestTokenModeDistinguishesTransportFailureFromRejectedCredential(t *testing.T) {
+	tests := []struct {
+		name        string
+		handler     http.HandlerFunc
+		wantInvalid bool
+	}{
+		{
+			name: "transport timeout",
+			handler: func(_ http.ResponseWriter, r *http.Request) {
+				<-r.Context().Done()
+			},
+			wantInvalid: false,
+		},
+		{
+			name: "unauthorized",
+			handler: func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"message":"unauthorized"}`))
+			},
+			wantInvalid: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(tt.handler)
+			defer srv.Close()
+			svc, cipher := testService(t)
+			credential, err := cipher.Encrypt(`{"access_token":"personal-token","user_id":"1938"}`)
+			if err != nil {
+				t.Fatalf("encrypt credential: %v", err)
+			}
+			ch := &storage.Channel{
+				Name: "newapi-token-" + tt.name, Type: storage.ChannelTypeNewAPI,
+				SiteURL: srv.URL, PasswordCipher: credential,
+				CredentialMode: storage.CredentialModeToken, MonitorEnabled: true,
+			}
+			if err := svc.Channels.Create(ch); err != nil {
+				t.Fatalf("create channel: %v", err)
+			}
+			resolved, err := svc.Resolve(context.Background(), ch)
+			if err != nil {
+				t.Fatalf("resolve: %v", err)
+			}
+			conn, err := connector.For(connector.TypeNewAPI)
+			if err != nil {
+				t.Fatalf("connector: %v", err)
+			}
+			ctx := context.Background()
+			if !tt.wantInvalid {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, 20*time.Millisecond)
+				defer cancel()
+			}
+			_, err = svc.EnsureSession(ctx, ch, resolved, conn)
+			if err == nil {
+				t.Fatal("EnsureSession succeeded, want error")
+			}
+			gotInvalid := strings.Contains(err.Error(), "token 已失效，请重新粘贴凭据")
+			if gotInvalid != tt.wantInvalid {
+				t.Fatalf("error = %q, invalid=%v want %v", err, gotInvalid, tt.wantInvalid)
+			}
+		})
 	}
 }
 

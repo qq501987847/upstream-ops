@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
   Bell,
@@ -20,6 +20,7 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Textarea } from "@/components/ui/textarea";
 import {
   Select,
   SelectContent,
@@ -32,7 +33,6 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useConfirm } from "@/components/ui/confirm-dialog";
 import { CaptchaFormDialog } from "@/components/monitor/captcha-form-dialog";
 import { NotificationFormDialog } from "@/components/monitor/notification-form-dialog";
-import { UpstreamSyncSettings } from "@/components/settings/upstream-sync-settings";
 import { apiFetch } from "@/lib/api";
 import { useTriggerRefresh } from "@/lib/refresh-context";
 import type {
@@ -68,6 +68,13 @@ const defaultGatewayConfig: SystemGatewayConfig = {
   usageErrorMsgRunes: 500,
   usageErrorHeaderValueRunes: 8192,
   usageErrorHeadersJSONBytes: 65536,
+  streamKeepaliveSeconds: 15,
+  streamIdleTimeoutSeconds: 120,
+  streamMaxLineBytes: 8388608,
+  publicPortalEnabled: false,
+  publicModels: [],
+  publicBaseURL: "",
+  pointsPerUSD: 10000,
 };
 
 function patchGateway(
@@ -83,6 +90,22 @@ function patchGateway(
       [key]: value,
     },
   };
+}
+
+function publicModelsToText(models: string[] | undefined) {
+  return (models ?? []).join("\n");
+}
+
+function parsePublicModels(value: string) {
+  const seen = new Set<string>();
+  const models: string[] = [];
+  for (const raw of value.split(/[\n,]/)) {
+    const model = raw.trim();
+    if (!model || seen.has(model)) continue;
+    seen.add(model);
+    models.push(model);
+  }
+  return models;
 }
 
 interface ProxyTestResult {
@@ -102,6 +125,8 @@ export default function SettingsPage() {
   const refresh = useTriggerRefresh();
   const { confirm, dialog: confirmDialog } = useConfirm();
   const [form, setForm] = useState<SystemConfig | null>(null);
+  // 文本框编辑期间保留原始多行内容；保存时再解析为模型数组。
+  const [publicModelsText, setPublicModelsText] = useState("");
   const [saving, setSaving] = useState(false);
   const [applying, setApplying] = useState(false);
   const [configSavedPendingApply, setConfigSavedPendingApply] = useState(false);
@@ -121,13 +146,22 @@ export default function SettingsPage() {
   const [activeTab, setActiveTab] = useState("system");
   const [versionInfo, setVersionInfo] = useState<AppVersion | null>(null);
 
+  // 用 ref 做“已初始化”守卫（沿用 queries.ts 里 hasDataRef 的惯例）：只拦截 effect，不需要触发渲染。
+  // 30 秒全局轮询每次都会让 query.data 变成新对象，没有守卫时 effect 会反复 setForm，覆盖未保存的编辑。
+  const hasInitializedRef = useRef(false);
+
   useEffect(() => {
+    // 仅在首次拿到服务端配置时回填表单；保存成功后会重置守卫，让 refetch 的最新配置再回填一次。
+    if (hasInitializedRef.current) return;
     if (query.data?.config) {
       const cfg = query.data.config;
+      const gateway = { ...defaultGatewayConfig, ...(cfg.gateway ?? {}) };
+      hasInitializedRef.current = true;
       setForm({
         ...cfg,
-        gateway: { ...defaultGatewayConfig, ...(cfg.gateway ?? {}) },
+        gateway,
       });
+      setPublicModelsText(publicModelsToText(gateway.publicModels));
     }
   }, [query.data]);
 
@@ -240,14 +274,24 @@ export default function SettingsPage() {
   }
 
   async function handleSave() {
+    if (!form) return;
     setSaving(true);
     try {
+      const payload: SystemConfig = {
+        ...form,
+        gateway: {
+          ...(form.gateway ?? defaultGatewayConfig),
+          publicModels: parsePublicModels(publicModelsText),
+        },
+      };
       await apiFetch("/settings/config", {
         method: "PUT",
-        body: JSON.stringify(form),
+        body: JSON.stringify(payload),
       });
       toast.success("已写入配置文件");
       setConfigSavedPendingApply(true);
+      // 保存成功后重置守卫，让下一次 query.data（refetch 结果）回填表单，展示服务端落盘后的配置。
+      hasInitializedRef.current = false;
       query.refetch();
       refresh();
     } catch (err) {
@@ -345,10 +389,6 @@ export default function SettingsPage() {
           </TabsTrigger>
           <TabsTrigger value="captcha" className="px-4 py-2">
             验证码服务
-          </TabsTrigger>
-          <TabsTrigger value="upstream-sync" className="px-4 py-2">
-            <Workflow className="size-3.5" />
-            上游动态同步
           </TabsTrigger>
         </TabsList>
 
@@ -586,6 +626,27 @@ export default function SettingsPage() {
                               scheduler: {
                                 ...prev.scheduler,
                                 rateCron: e.target.value,
+                              },
+                            }
+                          : prev,
+                      )
+                    }
+                  />
+                </Field>
+                <Field
+                  label="同步账号健康探测 Cron"
+                  description="控制已开启健康保护的目标 SUB2API 账号真实请求探测；留空关闭。"
+                >
+                  <Input
+                    value={form.scheduler.healthCron ?? ""}
+                    onChange={(e) =>
+                      setForm((prev) =>
+                        prev
+                          ? {
+                              ...prev,
+                              scheduler: {
+                                ...prev.scheduler,
+                                healthCron: e.target.value,
                               },
                             }
                           : prev,
@@ -1002,6 +1063,60 @@ export default function SettingsPage() {
                 />
               </Field>
               <Field
+                label="流式保活（秒）"
+                description={`已提交 SSE 流向下游发送保活帧的间隔，默认 ${defaultGatewayConfig.streamKeepaliveSeconds}。`}
+              >
+                <Input
+                  type="number"
+                  min={1}
+                  value={String(
+                    form.gateway?.streamKeepaliveSeconds ??
+                      defaultGatewayConfig.streamKeepaliveSeconds,
+                  )}
+                  onChange={(e) =>
+                    setForm((prev) =>
+                      patchGateway(prev, "streamKeepaliveSeconds", num(e.target.value)),
+                    )
+                  }
+                />
+              </Field>
+              <Field
+                label="流式空闲超时（秒）"
+                description={`上游收到有效数据后连续无数据的最大时长，默认 ${defaultGatewayConfig.streamIdleTimeoutSeconds}。`}
+              >
+                <Input
+                  type="number"
+                  min={1}
+                  value={String(
+                    form.gateway?.streamIdleTimeoutSeconds ??
+                      defaultGatewayConfig.streamIdleTimeoutSeconds,
+                  )}
+                  onChange={(e) =>
+                    setForm((prev) =>
+                      patchGateway(prev, "streamIdleTimeoutSeconds", num(e.target.value)),
+                    )
+                  }
+                />
+              </Field>
+              <Field
+                label="SSE 单行上限（字节）"
+                description={`防止异常上游单行撑爆内存，默认 ${defaultGatewayConfig.streamMaxLineBytes}。`}
+              >
+                <Input
+                  type="number"
+                  min={1024}
+                  value={String(
+                    form.gateway?.streamMaxLineBytes ??
+                      defaultGatewayConfig.streamMaxLineBytes,
+                  )}
+                  onChange={(e) =>
+                    setForm((prev) =>
+                      patchGateway(prev, "streamMaxLineBytes", num(e.target.value)),
+                    )
+                  }
+                />
+              </Field>
+              <Field
                 label="新建组默认冷却（秒）"
                 description={`创建网关组时默认临时暂停时长，默认 ${defaultGatewayConfig.tempPauseSeconds}。`}
               >
@@ -1129,6 +1244,129 @@ export default function SettingsPage() {
                   }
                 />
               </Field>
+            </div>
+          </SectionCard>
+
+          <SectionCard
+            icon={<KeyRound className="size-4 text-lime-600" />}
+            title="对外只读门户"
+            description="向 API Key 持有者提供脱敏用量、余额积分和模型状态；不开放任何管理、上游或路由信息。保存后点「应用配置」才会生效。"
+          >
+            <div className="space-y-4">
+              <InlineSwitch
+                id="gateway-public-portal"
+                label="启用对外门户"
+                description="开放 /v1/status 供匿名查看状态，并允许 API Key 持有者在 /portal 查询自己的用量与余额。"
+                checked={!!form.gateway?.publicPortalEnabled}
+                onCheckedChange={(checked) =>
+                  setForm((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          gateway: {
+                            ...(prev.gateway ?? defaultGatewayConfig),
+                            publicPortalEnabled: checked,
+                          },
+                        }
+                      : prev,
+                  )
+                }
+              />
+
+              {!form.auth.enabled ? (
+                <div className="border border-destructive/40 bg-destructive/10 px-4 py-3 text-sm text-foreground">
+                  <p className="font-medium text-destructive">需要先开启管理员鉴权</p>
+                  <p className="mt-1 text-xs leading-5 text-muted-foreground">
+                    对外门户启用时，服务端会拒绝“管理端无鉴权”的配置组合。请先在「系统设置」开启管理员账号与密码，再保存并应用。
+                  </p>
+                </div>
+              ) : null}
+
+              <Field
+                label="对外 API Base URL"
+                description="展示给 API Key 持有者的一键复制调用地址。填写完整公网地址，例如 https://api.example.com；留空时门户提示管理员设置。"
+              >
+                <Input
+                  type="url"
+                  inputMode="url"
+                  placeholder="https://api.example.com"
+                  value={form.gateway?.publicBaseURL ?? defaultGatewayConfig.publicBaseURL}
+                  onChange={(e) =>
+                    setForm((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            gateway: {
+                              ...(prev.gateway ?? defaultGatewayConfig),
+                              publicBaseURL: e.target.value,
+                            },
+                          }
+                        : prev,
+                    )
+                  }
+                />
+              </Field>
+
+              <div className="grid gap-4 lg:grid-cols-[minmax(0,0.8fr)_minmax(0,1.2fr)]">
+                <Field
+                  label="积分兑换比例"
+                  description="展示规则：1 USD = N 积分。不会改变网关真实 USD 配额、扣费或历史成本。"
+                >
+                  <Input
+                    type="number"
+                    min={1}
+                    step="1"
+                    value={String(form.gateway?.pointsPerUSD ?? defaultGatewayConfig.pointsPerUSD)}
+                    onChange={(e) =>
+                      setForm((prev) =>
+                        prev
+                          ? {
+                              ...prev,
+                              gateway: {
+                                ...(prev.gateway ?? defaultGatewayConfig),
+                                pointsPerUSD: num(e.target.value),
+                              },
+                            }
+                          : prev,
+                      )
+                    }
+                  />
+                </Field>
+                <Field
+                  label="匿名状态页公开模型"
+                  description="一行一个模型 ID，也可用逗号分隔。仅这些模型会出现在匿名状态页；留空即不公开任何模型。"
+                >
+                  <Textarea
+                    className="min-h-24 resize-y whitespace-pre-wrap font-mono text-xs"
+                    placeholder={"gpt-4o\nclaude-sonnet-4\ngemini-2.5-pro"}
+                    value={publicModelsText}
+                    onChange={(e) => {
+                      const value = e.target.value;
+                      setPublicModelsText(value);
+                      // 同步结构化表单，保证其它保存路径仍能看到最新值；文本框本身
+                      // 始终由 publicModelsText 控制，因而不会丢失尾部换行或空行。
+                      setForm((prev) =>
+                        prev
+                          ? {
+                              ...prev,
+                              gateway: {
+                                ...(prev.gateway ?? defaultGatewayConfig),
+                                publicModels: parsePublicModels(value),
+                              },
+                            }
+                          : prev,
+                      );
+                    }}
+                  />
+                </Field>
+              </div>
+
+              <div className="border border-border bg-background/70 px-4 py-3 text-xs leading-5 text-muted-foreground">
+                <p className="font-medium text-foreground">对外地址与数据边界</p>
+                <p className="mt-1">
+                  匿名状态：<code>/v1/status</code>；持有者门户：<code>/portal</code>；程序化查询：<code>/v1/portal/account</code>（使用 Authorization 或 X-API-Key 请求头）。状态只复用已有请求结果，不发额外探测；对外响应不会包含上游 URL、渠道、路由、IP 或错误正文。
+                </p>
+              </div>
             </div>
           </SectionCard>
 
@@ -1589,9 +1827,6 @@ export default function SettingsPage() {
           </SectionCard>
         </TabsContent>
 
-        <TabsContent value="upstream-sync">
-          <UpstreamSyncSettings />
-        </TabsContent>
       </Tabs>
 
       <NotificationFormDialog
@@ -1787,11 +2022,13 @@ function captchaLabel(type: CaptchaConfig["type"]) {
     "2captcha": "2Captcha",
     anticaptcha: "AntiCaptcha",
     yescaptcha: "YesCaptcha",
+    cloakbrowser: "CloakBrowser（自建）",
   };
   return map[type] ?? type;
 }
 
 function formatCaptchaBalance(item: CaptchaConfig) {
+  if (item.balance_unit === "local") return "自建 · 无额度";
   if (item.last_balance == null) return "—";
   if (item.balance_unit === "points") return `${decimal(item.last_balance, 0)} 点`;
   return money(item.last_balance, { precise: true });

@@ -16,13 +16,13 @@ type ResponsesToAnthropicStream struct {
 	messageStopSent  bool
 	done             bool
 
-	contentBlockIndex int
-	contentBlockOpen  bool
-	currentBlockType  string // text | thinking | tool_use
-	currentToolName   string
-	currentToolArgs   string
+	contentBlockIndex   int
+	contentBlockOpen    bool
+	currentBlockType    string // text | thinking | tool_use
+	currentToolName     string
+	currentToolArgs     string
 	currentToolHadDelta bool
-	hasToolCall       bool
+	hasToolCall         bool
 
 	// output_index → anthropic content block index
 	outputIndexToBlockIdx map[int]int
@@ -123,12 +123,6 @@ func (s *ResponsesToAnthropicStream) handleCreated(payload map[string]any) [][]b
 		}
 		if m, ok := resp["model"].(string); ok && m != "" && s.Model == "" {
 			s.Model = m
-		}
-		if m, ok := resp["model"].(string); ok && m != "" {
-			// 保留调用方 model 覆盖；仅在空时用上游
-			if s.Model == "" || s.Model == "msg_stream" {
-				s.Model = m
-			}
 		}
 	}
 	return s.ensureMessageStart()
@@ -433,7 +427,7 @@ func (s *ResponsesToAnthropicStream) handleCompletedPayload(payload map[string]a
 		if id, ok := resp["id"].(string); ok && id != "" {
 			s.MsgID = id
 		}
-		if m, ok := resp["model"].(string); ok && m != "" && (s.Model == "" || s.Model == "msg_stream") {
+		if m, ok := resp["model"].(string); ok && m != "" && s.Model == "" {
 			s.Model = m
 		}
 		// 若流中从未推过 delta，从 completed.output 兜底合成（仍一次性，但保证有内容）
@@ -493,8 +487,8 @@ func (s *ResponsesToAnthropicStream) synthesizeFromOutput(resp map[string]any) [
 			s.contentBlockOpen = true
 			s.currentBlockType = "thinking"
 			frames = append(frames, encodeSSEFrame("content_block_start", map[string]any{
-				"type":  "content_block_start",
-				"index": idx,
+				"type":          "content_block_start",
+				"index":         idx,
 				"content_block": map[string]any{"type": "thinking", "thinking": ""},
 			}))
 			frames = append(frames, encodeSSEFrame("content_block_delta", map[string]any{
@@ -528,8 +522,8 @@ func (s *ResponsesToAnthropicStream) synthesizeFromOutput(resp map[string]any) [
 			s.contentBlockOpen = true
 			s.currentBlockType = "text"
 			frames = append(frames, encodeSSEFrame("content_block_start", map[string]any{
-				"type":  "content_block_start",
-				"index": idx,
+				"type":          "content_block_start",
+				"index":         idx,
 				"content_block": map[string]any{"type": "text", "text": ""},
 			}))
 			frames = append(frames, encodeSSEFrame("content_block_delta", map[string]any{
@@ -736,7 +730,7 @@ func (s *ResponsesToOpenAIStream) Feed(eventName, data string) [][]byte {
 			if id, ok := resp["id"].(string); ok && id != "" {
 				s.MsgID = id
 			}
-			if m, ok := resp["model"].(string); ok && m != "" {
+			if m, ok := resp["model"].(string); ok && m != "" && s.Model == "" {
 				s.Model = m
 			}
 		}

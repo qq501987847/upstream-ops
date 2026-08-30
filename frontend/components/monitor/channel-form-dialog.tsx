@@ -51,6 +51,7 @@ interface FormState {
   name: string
   type: ChannelType
   site_url: string
+  api_base_url: string
   username: string
   sort_order: string
   password: string
@@ -75,6 +76,7 @@ interface FormState {
   ignore_announcements: boolean
   subscription_enabled: boolean
   proxy_enabled: boolean
+  tls_insecure_skip_verify: boolean
   captcha_config_id: string // "" 表示不绑定
 }
 
@@ -84,6 +86,7 @@ function initialState(c?: Channel | null): FormState {
     name: c?.name ?? "",
     type: c?.type ?? "sub2api",
     site_url: c?.site_url ?? "",
+    api_base_url: c?.api_base_url ?? "",
     username: c?.username ?? "",
     sort_order: c?.sort_order != null ? String(c.sort_order) : "1",
     password: "",
@@ -103,6 +106,7 @@ function initialState(c?: Channel | null): FormState {
     ignore_announcements: c?.ignore_announcements ?? false,
     subscription_enabled: c?.subscription_enabled ?? false,
     proxy_enabled: c?.proxy_enabled ?? false,
+    tls_insecure_skip_verify: c?.tls_insecure_skip_verify ?? false,
     captcha_config_id: c?.captcha_config_id != null ? String(c.captcha_config_id) : "",
   }
 }
@@ -250,6 +254,7 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
         const body: Record<string, unknown> = {
           name: form.name,
           site_url: form.site_url,
+          api_base_url: form.api_base_url.trim(),
           username: form.username,
           sort_order: sortOrder,
           credential_mode: form.credential_mode,
@@ -262,6 +267,7 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
           ignore_announcements: form.ignore_announcements,
           subscription_enabled: supportsSubscription && form.subscription_enabled,
           proxy_enabled: form.proxy_enabled,
+          tls_insecure_skip_verify: form.tls_insecure_skip_verify,
           captcha_config_id: captchaConfigID,
         }
         if (!isTokenMode && form.password) body.password = form.password
@@ -277,6 +283,7 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
             name: form.name,
             type: form.type,
             site_url: form.site_url,
+            api_base_url: form.api_base_url.trim(),
             username: form.username,
             sort_order: sortOrder,
             credential_mode: form.credential_mode,
@@ -291,6 +298,7 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
             ignore_announcements: form.ignore_announcements,
             subscription_enabled: supportsSubscription && form.subscription_enabled,
             proxy_enabled: form.proxy_enabled,
+            tls_insecure_skip_verify: form.tls_insecure_skip_verify,
             captcha_config_id: captchaConfigID,
           }),
         })
@@ -370,6 +378,20 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
               required
               disabled={submitting}
             />
+          </div>
+
+          <div className="space-y-1.5">
+            <Label htmlFor="api_base_url">API 端点（可选）</Label>
+            <Input
+              id="api_base_url"
+              placeholder="留空则使用站点地址"
+              value={form.api_base_url}
+              onChange={(e) => setForm({ ...form, api_base_url: e.target.value })}
+              disabled={submitting}
+            />
+            <p className="text-[11px] text-muted-foreground">
+              用于本地 API 请求、登录和验证码回退；留空时均使用站点地址。
+            </p>
           </div>
 
           {/* 凭据类型 toggle */}
@@ -714,6 +736,20 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
             <Switch
               checked={form.proxy_enabled}
               onCheckedChange={(v) => setForm({ ...form, proxy_enabled: v })}
+              disabled={submitting}
+            />
+          </div>
+
+          <div className="flex items-center justify-between rounded-lg border border-border px-3 py-2">
+            <div>
+              <p className="text-sm font-medium">跳过 TLS 证书校验</p>
+              <p className="text-xs text-muted-foreground">
+                自签证书 / 仅 IP 访问 HTTPS 时开启（仅该渠道）
+              </p>
+            </div>
+            <Switch
+              checked={form.tls_insecure_skip_verify}
+              onCheckedChange={(v) => setForm({ ...form, tls_insecure_skip_verify: v })}
               disabled={submitting}
             />
           </div>

@@ -16,6 +16,7 @@ import type { RateChangeLog, RateChangeLogPage } from "@/lib/api-types"
 import { channelTypeLabel, formatRatio, ratioDelta, relativeTime, shortTime } from "@/lib/format"
 import { useChannels, useDashboardSummary } from "@/lib/queries"
 import { cn } from "@/lib/utils"
+import { ChannelTypeBadge } from "@/components/channel-type-badge"
 
 const DIALOG_SIZE = 20
 
@@ -186,17 +187,11 @@ function MultiplierChangeRow({
       <div className="min-w-0 flex-1">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           <span className="truncate text-sm font-semibold text-foreground">{item.model_name}</span>
-          <span
-            className={cn(
-              "inline-flex items-center rounded-md px-1.5 py-0.5 text-[10px] font-medium ring-1 ring-inset",
-              chType === "newapi"
-                ? "bg-brand/10 text-brand ring-brand/20"
-                : "bg-foreground/5 text-foreground ring-border",
-            )}
-          >
+          {/* 用渠道类型配色的角标展示渠道名 + 类型后缀 */}
+          <ChannelTypeBadge type={chType} muted className="rounded-md">
             {ch?.name ?? `#${item.channel_id}`}
             {chType ? <span className="ml-1 opacity-60">{channelTypeLabel(chType)}</span> : null}
-          </span>
+          </ChannelTypeBadge>
         </div>
         <div className="mt-1.5 flex items-center text-xs">
           <div>

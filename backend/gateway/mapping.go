@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"encoding/json"
+	"sort"
 	"strings"
 )
 
@@ -75,6 +76,61 @@ func ResolveModel(requested string, maps ...map[string]string) (upstream string,
 		return current, ""
 	}
 	return current, strings.Join(parts, "->")
+}
+
+// ReverseModelIDs returns the client-visible IDs that resolve to one upstream
+// model through the supplied mapping layers. Mapping layers are applied in the
+// same order as ResolveModel (for example route mapping, then group mapping).
+// A wildcard cannot be reversed into a finite list, so the upstream ID is used
+// as the fallback when no explicit alias matches.
+func ReverseModelIDs(upstream string, maps ...map[string]string) []string {
+	upstream = strings.TrimSpace(upstream)
+	if upstream == "" {
+		return nil
+	}
+	keys := make(map[string]struct{})
+	// A value produced by another mapping layer is an internal hop, not a
+	// client-facing model ID. Keep it out of the advertised list even though
+	// ResolveModel would technically accept it when supplied directly.
+	intermediate := make(map[string]struct{})
+	for _, m := range maps {
+		for key, value := range m {
+			key = strings.TrimSpace(key)
+			value = strings.TrimSpace(value)
+			if key != "" && key != "*" {
+				keys[key] = struct{}{}
+			}
+			if value != "" && value != "*" {
+				intermediate[value] = struct{}{}
+			}
+		}
+	}
+	sortedKeys := make([]string, 0, len(keys))
+	for key := range keys {
+		sortedKeys = append(sortedKeys, key)
+	}
+	sort.Strings(sortedKeys)
+
+	aliases := make([]string, 0, len(sortedKeys)+1)
+	seen := make(map[string]struct{}, len(sortedKeys)+1)
+	for _, key := range sortedKeys {
+		if _, ok := intermediate[key]; ok {
+			continue
+		}
+		resolved, _ := ResolveModel(key, maps...)
+		if resolved != upstream {
+			continue
+		}
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		aliases = append(aliases, key)
+	}
+	if len(aliases) == 0 {
+		return []string{upstream}
+	}
+	return aliases
 }
 
 // RewriteModelInBody 若 body 是 JSON 对象则改写 model 字段。

@@ -3,12 +3,56 @@ package gateway
 import (
 	_ "embed"
 	"encoding/json"
+	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"sync"
 
 	"github.com/bejix/upstream-ops/backend/storage"
 )
+
+// BillingMode 是下游网关组的扣费方式。
+// token：按模型的输入/输出 token 单价计费；per_request：每个成功的客户端请求
+// 固定扣一次组级价格。重试/顺延的失败尝试不会重复扣费。
+type BillingMode string
+
+const (
+	BillingModeToken      BillingMode = "token"
+	BillingModePerRequest BillingMode = "per_request"
+)
+
+// normalizeBillingMode 兼容历史/手工配置中的别名；未知值回退到安全的 token 模式。
+func normalizeBillingMode(raw string) BillingMode {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "per_request", "per-request", "request":
+		return BillingModePerRequest
+	default:
+		return BillingModeToken
+	}
+}
+
+// parseBillingMode 用于管理面校验，不把拼写错误静默保存成另一种计费方式。
+func parseBillingMode(raw string) (BillingMode, error) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" || s == string(BillingModeToken) {
+		return BillingModeToken, nil
+	}
+	if s == string(BillingModePerRequest) || s == "per-request" || s == "request" {
+		return BillingModePerRequest, nil
+	}
+	return "", fmt.Errorf("invalid billing_mode: %s", raw)
+}
+
+func validateGroupBilling(mode BillingMode, perRequestPrice float64) error {
+	if math.IsNaN(perRequestPrice) || math.IsInf(perRequestPrice, 0) || perRequestPrice < 0 {
+		return fmt.Errorf("per_request_price must be a finite non-negative number")
+	}
+	if mode == BillingModePerRequest && perRequestPrice <= 0 {
+		return fmt.Errorf("per_request_price must be greater than 0 when billing_mode=per_request")
+	}
+	return nil
+}
 
 //go:embed pricing/default_prices.json
 var defaultPricesJSON []byte
@@ -389,6 +433,8 @@ func SplitOpenAIUsageBuckets(raw UsageTokens) UsageTokens {
 
 // CostBreakdown 费用拆分。
 type CostBreakdown struct {
+	// BillingMode 记录本次实际使用的计费模式，供 usage 记录和门户展示使用。
+	BillingMode       string
 	InputCost         float64
 	OutputCost        float64
 	CacheCreationCost float64
@@ -427,6 +473,7 @@ func CalculateCost(p ModelPricing, tokens UsageTokens, rateMultiplier, billingRa
 	img := float64(tokens.ImageOutputTokens) * p.OutputPricePerToken
 	total := in + out + cc + cr + img
 	return CostBreakdown{
+		BillingMode:       string(BillingModeToken),
 		InputCost:         in,
 		OutputCost:        out,
 		CacheCreationCost: cc,
@@ -435,4 +482,33 @@ func CalculateCost(p ModelPricing, tokens UsageTokens, rateMultiplier, billingRa
 		TotalCost:         total,
 		ActualCost:        total * accountRate,
 	}
+}
+
+// CalculateCostForGroup 根据组级计费策略计算下游应扣金额。
+//
+// 按次模式的价格是管理员设置的最终 USD 售价，不再乘上上游账号倍率；只有成功
+// 的客户端请求才产生固定费用。失败尝试返回 BillingMode=per_request 但金额为 0，
+// 这样管理端仍能看出策略，同时不会把重试/顺延误记成收费请求。
+func CalculateCostForGroup(
+	group *storage.GatewayGroup,
+	p ModelPricing,
+	tokens UsageTokens,
+	rateMultiplier, billingRateMultiplier float64,
+	success bool,
+) CostBreakdown {
+	if group != nil && normalizeBillingMode(group.BillingMode) == BillingModePerRequest {
+		if !success {
+			return CostBreakdown{BillingMode: string(BillingModePerRequest)}
+		}
+		price := group.PerRequestPrice
+		if price < 0 || math.IsNaN(price) || math.IsInf(price, 0) {
+			price = 0
+		}
+		return CostBreakdown{
+			BillingMode: string(BillingModePerRequest),
+			TotalCost:   price,
+			ActualCost:  price,
+		}
+	}
+	return CalculateCost(p, tokens, rateMultiplier, billingRateMultiplier)
 }

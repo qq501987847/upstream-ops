@@ -1,6 +1,7 @@
 import type {
   GatewayModelListItem,
   GatewayModelTestResult,
+  GatewayBillingMode,
   GatewayProviderOption,
   GatewayRoute,
   GatewayRouteSourceKind,
@@ -32,6 +33,8 @@ export type GroupFormState = {
   failover_on_4xx: boolean
   cooldown_seconds: string
   first_token_timeout_sec: string
+  billing_mode: GatewayBillingMode
+  per_request_price: string
   /** 组级统一 User-Agent；路由选「组」时使用 */
   user_agent: string
 }
@@ -44,6 +47,8 @@ export type KeyFormState = {
   name: string
   status: "active" | "disabled"
   quota: string
+  /** 0 表示不限；按 Key 限制同时在途的网关推理请求。 */
+  concurrency: string
   ip_whitelist: string
   ip_blacklist: string
   /** 勾选后使用 custom_key；未勾选则按 key_len 自动生成 */
@@ -56,10 +61,15 @@ export type KeyFormState = {
 
 export type PriceFormState = {
   model_name: string
+  /** USD or CNY_EQ_USD (国内价按 1:1 数值计费，不做汇率换算) */
+  currency: string
   input_mtok: string
   output_mtok: string
   cache_create_mtok: string
   cache_read_mtok: string
+  /** JSON arrays kept as text so advanced tier/window ranges remain editable */
+  tiers_json: string
+  peak_windows_json: string
   enabled: boolean
 }
 
@@ -304,11 +314,45 @@ export const emptyRoute = (): Partial<GatewayRoute> => ({
   billing_rate_multiplier: 1,
   enabled: true,
   model_mapping: "",
+  model_whitelist: "",
   upstream_protocol: "auto",
   concurrency: 10,
   user_agent_mode: "passthrough",
   user_agent_custom: "",
 })
+
+export function parseModelWhitelistJSON(raw?: string): string[] {
+  const value = raw?.trim() ?? ""
+  if (!value || value === "[]" || value === "null") return []
+  if (value.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(value) as unknown
+      if (Array.isArray(parsed)) {
+        return uniqueModelIDs(parsed.filter((item): item is string => typeof item === "string"))
+      }
+    } catch {
+      // Fall through to the hand-written comma-separated form.
+    }
+  }
+  return uniqueModelIDs(value.split(/[\n,]/g))
+}
+
+export function serializeModelWhitelistJSON(models: string[]): string {
+  const values = uniqueModelIDs(models)
+  return values.length ? JSON.stringify(values) : ""
+}
+
+function uniqueModelIDs(models: string[]): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const model of models) {
+    const value = model.trim()
+    if (!value || seen.has(value)) continue
+    seen.add(value)
+    out.push(value)
+  }
+  return out
+}
 
 export function routeSourceKind(r: Partial<GatewayRoute>): GatewayRouteSourceKind {
   if (r.source_kind === "provider") return "provider"
@@ -487,6 +531,8 @@ export const emptyGroupForm = (): GroupFormState => ({
   failover_on_4xx: false,
   cooldown_seconds: "30",
   first_token_timeout_sec: "0",
+  billing_mode: "token",
+  per_request_price: "0",
   user_agent: "",
 })
 
@@ -494,6 +540,7 @@ export const emptyKeyForm = (): KeyFormState => ({
   name: "",
   status: "active",
   quota: "0",
+  concurrency: "0",
   ip_whitelist: "",
   ip_blacklist: "",
   use_custom_key: false,
@@ -504,10 +551,13 @@ export const emptyKeyForm = (): KeyFormState => ({
 
 export const emptyPriceForm = (): PriceFormState => ({
   model_name: "",
+  currency: "CNY_EQ_USD",
   input_mtok: "0",
   output_mtok: "0",
   cache_create_mtok: "0",
   cache_read_mtok: "0",
+  tiers_json: "[]",
+  peak_windows_json: "[]",
   enabled: true,
 })
 

@@ -5,8 +5,8 @@ import { ChannelFormDialog } from "@/components/monitor/channel-form-dialog"
 import type { Channel } from "@/lib/api-types"
 
 /**
- * AddChannelContext 让任何位置（比如 DockBar）触发"新建渠道"对话框，
- * Dialog 本身只挂载一次，挂在 AppShell 顶层。
+ * AddChannelContext 让任何位置（比如侧栏「添加渠道」）触发新建渠道对话框，
+ * Dialog 本身只挂载一次，挂在 Provider 顶层。
  */
 interface AddChannelContextValue {
   openAdd: () => void

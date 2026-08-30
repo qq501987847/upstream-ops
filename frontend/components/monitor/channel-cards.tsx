@@ -1,10 +1,9 @@
 "use client"
 
 import { useEffect, useMemo, useRef, useState } from "react"
+import { Link } from "react-router-dom"
 import { toast } from "sonner"
 import {
-  ArrowUpDown,
-  ArrowRightLeft,
   CheckCircle2,
   ChevronDown,
   CreditCard,
@@ -47,32 +46,32 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip"
-import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
-import { ScrollArea } from "@/components/ui/scroll-area"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
+import { TableStateRow } from "@/components/table-state-row"
+import { SortableHead, type SortDir } from "@/components/sortable-head"
+import { ChannelTypeBadge } from "@/components/channel-type-badge"
 import { useConfirm } from "@/components/ui/confirm-dialog"
-import { useChannels, useChannelsPage, useChannelRates } from "@/lib/queries"
+import { useChannels, useChannelsPage, useChannelRatesMap } from "@/lib/queries"
 import { apiFetch } from "@/lib/api"
 import { useTriggerRefresh } from "@/lib/refresh-context"
-import { channelTypeLabel, decimal, formatRatio, money, relativeTime } from "@/lib/format"
+import { channelTypeLabel, decimal, formatRatio, money, ratioTone, relativeTime } from "@/lib/format"
 import { cn } from "@/lib/utils"
 import { syncAllChannelsStream, syncChannelStream, testLoginStream, type ProgressEvent } from "@/lib/sync-stream"
 import type { Channel, ChannelRedeemResult, RateSnapshot } from "@/lib/api-types"
 import { ChannelFormDialog } from "@/components/monitor/channel-form-dialog"
 import { ChannelRedeemDialog } from "@/components/monitor/channel-redeem-dialog"
 import { ChannelRechargeDialog } from "@/components/monitor/channel-recharge-dialog"
-import {
-  ChannelAPIKeysDialog,
-  type ChannelAPIKeyInitialAction,
-} from "@/components/monitor/channel-api-keys-dialog"
+import { ChannelAPIKeysDialog } from "@/components/monitor/channel-api-keys-dialog"
 import {
   ChannelSubscriptionUsageMetricTiles,
 } from "@/components/monitor/channel-subscription-usage-dialog"
 
 type Status = "healthy" | "low" | "failed" | "idle"
 type ChannelPageSize = 9 | 18 | 36 | 72 | 81 | "all"
-type GroupSortMode = "channel-asc" | "channel-desc" | "ratio-asc" | "ratio-desc"
+type ChannelStatusFilter = "all" | Status | "paused"
+// 表格模式的可排序列：渠道名 / 余额 / 今日消费 / 最近同步。
+type ChannelTableSortKey = "name" | "balance" | "today_cost" | "updated"
 
 const channelPageSizeOptions: ChannelPageSize[] = [9, 18, 36, 72, 81, "all"]
 
@@ -92,8 +91,18 @@ function statusOf(c: Channel): Status {
 const statusMap: Record<Status, { label: string; cls: string }> = {
   healthy: { label: "健康", cls: "text-success bg-success/10" },
   low: { label: "低余额", cls: "text-warning bg-warning/10" },
-  failed: { label: "登录失败", cls: "text-danger bg-danger/10" },
+  failed: { label: "采集失败", cls: "text-danger bg-danger/10" },
   idle: { label: "尚未采集", cls: "text-muted-foreground bg-muted/40" },
+}
+
+function statusLabel(c: Channel, status: Status): string {
+  if (status !== "failed") return statusMap[status].label
+  const error = c.last_error?.toLowerCase() ?? ""
+  if (/turnstile|cloudflare|just a moment|captcha|验证码|打码|403/.test(error)) return "验证失败"
+  if (/unauthorized|forbidden|access[_ -]?token|refresh[_ -]?token|\b401\b|登录|鉴权/.test(error)) return "登录失效"
+  if (/rate|ratio|倍率|分组/.test(error)) return "倍率失败"
+  if (/balance|余额|消费/.test(error)) return "余额失败"
+  return statusMap.failed.label
 }
 
 function StatTile({ label, children }: { label: string; children: React.ReactNode }) {
@@ -115,18 +124,13 @@ function rechargeMultiplierTip(c: Channel) {
   return `充值倍率：跟随上游（${mode}）`
 }
 
-/** ratioTone 按倍率给 chip 上色，与 ChannelRatesPanel 共用同一套规则。 */
-function ratioTone(r: number): string {
-  if (r <= 0.8) return "bg-success/10 text-success ring-success/20"
-  if (r > 2) return "bg-danger/10 text-danger ring-danger/20"
-  if (r > 1.2) return "bg-warning/10 text-warning ring-warning/20"
-  return "bg-muted text-foreground ring-border"
-}
-
-/** InlineRates 在渠道卡片内部展示当前所有分组倍率，默认 2 行折叠 + 展开按钮。 */
-function InlineRates({ channelID }: { channelID: number }) {
-  const { data, loading } = useChannelRates(channelID)
-  const rates = [...(data ?? [])].sort((a, b) => a.ratio - b.ratio)
+/**
+ * InlineRates 在渠道卡片内部展示当前所有分组倍率，默认 2 行折叠 + 展开按钮。
+ * 倍率数据由父级 useChannelRatesMap 一次批量拉取后传入，不再逐卡请求。
+ * rates 为 undefined 表示批量请求尚未返回。
+ */
+function InlineRates({ rates: ratesInput }: { rates: RateSnapshot[] | undefined }) {
+  const rates = [...(ratesInput ?? [])].sort((a, b) => a.ratio - b.ratio)
   const [expanded, setExpanded] = useState(false)
   const [hasOverflow, setHasOverflow] = useState(false)
   const chipBoxRef = useRef<HTMLDivElement>(null)
@@ -146,7 +150,6 @@ function InlineRates({ channelID }: { channelID: number }) {
     return () => ro.disconnect()
   }, [rates.length, expanded])
 
-  if (loading) return null
   if (rates.length === 0) return null
 
   const showToggle = hasOverflow || expanded
@@ -222,245 +225,58 @@ function InlineRates({ channelID }: { channelID: number }) {
   )
 }
 
-interface ChannelGroupRow {
-  key: string
-  channel: Channel
-  rate: RateSnapshot
-}
+/**
+ * GroupsCell 在表格行内展示渠道分组：前 2 个芯片 + 超出折叠为 +N，悬浮可看全部分组与倍率。
+ * 数据同样来自父级批量拉取；undefined 表示还没拿到。
+ */
+function GroupsCell({ rates: ratesInput }: { rates: RateSnapshot[] | undefined }) {
+  const rates = [...(ratesInput ?? [])].sort((a, b) => a.ratio - b.ratio)
 
-interface ChannelAPIKeyDialogState {
-  channel: Channel
-  initialAction?: ChannelAPIKeyInitialAction
-}
+  if (!ratesInput) {
+    return <span className="text-[10px] text-muted-foreground">{"…"}</span>
+  }
+  if (rates.length === 0) {
+    return <span className="text-[10px] text-muted-foreground">{"—"}</span>
+  }
 
-function ChannelGroupsDialog({
-  open,
-  onOpenChange,
-  channels,
-  onAPIKeyAction,
-  nestedDialogOpen,
-}: {
-  open: boolean
-  onOpenChange: (open: boolean) => void
-  channels: Channel[]
-  onAPIKeyAction: (channel: Channel, rate: RateSnapshot, type: "create" | "migrate") => void
-  nestedDialogOpen: boolean
-}) {
-  const [query, setQuery] = useState("")
-  const [sortMode, setSortMode] = useState<GroupSortMode>("channel-asc")
-  const [rows, setRows] = useState<ChannelGroupRow[]>([])
-  const [loading, setLoading] = useState(false)
-  const [error, setError] = useState<string | null>(null)
-  const [dialogContentElement, setDialogContentElement] = useState<HTMLDivElement | null>(null)
-
-  useEffect(() => {
-    if (!open) return
-    let cancelled = false
-    setLoading(true)
-    setError(null)
-
-    Promise.all(
-      channels.map(async (channel) => {
-        const rates = await apiFetch<RateSnapshot[]>(`/channels/${channel.id}/rates`)
-        return { channel, rates }
-      }),
-    )
-      .then((result) => {
-        if (cancelled) return
-        setRows(
-          result.flatMap(({ channel, rates }) =>
-            rates.map((rate) => ({
-              key: `${channel.id}-${rate.id}`,
-              channel,
-              rate,
-            })),
-          ),
-        )
-      })
-      .catch((e: Error) => {
-        if (!cancelled) setError(e.message || "加载分组失败")
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false)
-      })
-
-    return () => {
-      cancelled = true
-    }
-  }, [open, channels])
-
-  const filteredRows = useMemo(() => {
-    const q = query.trim().toLowerCase()
-    return rows
-      .filter(({ channel, rate }) => {
-        if (!q) return true
-        return [
-          channel.name,
-          channelTypeLabel(channel.type),
-          rate.model_name,
-          rate.description ?? "",
-          formatRatio(rate.ratio),
-        ].some((value) => value.toLowerCase().includes(q))
-      })
-      .sort((a, b) => {
-        if (sortMode === "ratio-asc" || sortMode === "ratio-desc") {
-          const diff = a.rate.ratio - b.rate.ratio
-          return sortMode === "ratio-asc" ? diff : -diff
-        }
-        const diff = a.channel.name.localeCompare(b.channel.name, "zh-CN")
-          || a.rate.model_name.localeCompare(b.rate.model_name, "zh-CN")
-        return sortMode === "channel-asc" ? diff : -diff
-      })
-  }, [query, rows, sortMode])
-
-  const channelCount = new Set(rows.map((row) => row.channel.id)).size
+  const visible = rates.slice(0, 2)
+  const rest = rates.length - visible.length
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent
-        ref={setDialogContentElement}
-        className="sm:max-w-4xl"
-        onInteractOutside={(event) => {
-          if (nestedDialogOpen) event.preventDefault()
-        }}
-        onEscapeKeyDown={(event) => {
-          if (nestedDialogOpen) event.preventDefault()
-        }}
-      >
-        <DialogHeader>
-          <DialogTitle className="text-base font-medium">{"分组"}</DialogTitle>
-          <DialogDescription className="text-xs">
-            {loading ? "正在加载全部渠道分组" : `${rows.length} 个分组 · ${channelCount} 个渠道`}
-          </DialogDescription>
-        </DialogHeader>
-
-        <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-          <div className="relative min-w-0 flex-1">
-            <Search className="pointer-events-none absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
-            <Input
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="搜索渠道、分组或倍率"
-              className="h-9 pl-8 text-xs"
-            />
-          </div>
-          <Select value={sortMode} onValueChange={(value) => setSortMode(value as GroupSortMode)}>
-            <SelectTrigger className="h-9 w-full gap-2 text-xs sm:w-40">
-              <ArrowUpDown className="size-4 text-muted-foreground" />
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent align="end">
-              <SelectItem value="channel-asc">{"渠道 A-Z"}</SelectItem>
-              <SelectItem value="channel-desc">{"渠道 Z-A"}</SelectItem>
-              <SelectItem value="ratio-asc">{"倍率从低到高"}</SelectItem>
-              <SelectItem value="ratio-desc">{"倍率从高到低"}</SelectItem>
-            </SelectContent>
-          </Select>
-        </div>
-
-        <ScrollArea className="h-[60vh] rounded-md border">
-          <Table className="text-xs">
-            <TableHeader>
-              <TableRow>
-                <TableHead className="h-9 font-medium text-muted-foreground">{"渠道"}</TableHead>
-                <TableHead className="hidden h-9 font-medium text-muted-foreground sm:table-cell">{"类型"}</TableHead>
-                <TableHead className="h-9 font-medium text-muted-foreground">{"分组"}</TableHead>
-                <TableHead className="h-9 text-right font-medium text-muted-foreground">{"倍率"}</TableHead>
-                <TableHead className="hidden h-9 text-right font-medium text-muted-foreground sm:table-cell">{"更新"}</TableHead>
-                <TableHead className="h-9 text-right font-medium text-muted-foreground">{"操作"}</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {loading ? (
-                <TableRow>
-                  <TableCell colSpan={6} className="h-24 text-center text-xs text-muted-foreground">
-                    {"加载中…"}
-                  </TableCell>
-                </TableRow>
-              ) : error ? (
-                <TableRow>
-                  <TableCell colSpan={6} className="h-24 text-center text-xs text-danger">
-                    {error}
-                  </TableCell>
-                </TableRow>
-              ) : filteredRows.length === 0 ? (
-                <TableRow>
-                  <TableCell colSpan={6} className="h-24 text-center text-xs text-muted-foreground">
-                    {rows.length === 0 ? "暂无分组数据" : "没有匹配的分组"}
-                  </TableCell>
-                </TableRow>
-              ) : (
-                filteredRows.map(({ key, channel, rate }) => (
-                  <TableRow key={key}>
-                    <TableCell>{channel.name}</TableCell>
-                    <TableCell className="hidden sm:table-cell">
-                      <span
-                        className={cn(
-                          "inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-normal ring-1 ring-inset",
-                          channel.type === "newapi"
-                            ? "bg-brand/10 text-brand ring-brand/20"
-                            : "bg-sky-500/10 text-sky-700 ring-sky-500/25 dark:text-sky-300",
-                        )}
-                      >
-                        {channelTypeLabel(channel.type)}
-                      </span>
-                    </TableCell>
-                    <TableCell className="min-w-40 whitespace-normal sm:min-w-60">
-                      <div>{rate.model_name}</div>
-                      {rate.description ? (
-                        <div className="mt-0.5 line-clamp-2 text-xs text-muted-foreground">
-                          {rate.description}
-                        </div>
-                      ) : null}
-                    </TableCell>
-                    <TableCell className="text-right tabular-nums">
-                      <span className={cn("rounded px-1.5 py-0.5 ring-1 ring-inset", ratioTone(rate.ratio))}>
-                        {formatRatio(rate.ratio)}
-                      </span>
-                    </TableCell>
-                    <TableCell className="hidden text-right text-muted-foreground sm:table-cell">
-                      {relativeTime(rate.last_seen_at)}
-                    </TableCell>
-                    <TableCell className="text-right">
-                      <DropdownMenu>
-                        <DropdownMenuTrigger asChild>
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="icon"
-                            className="touch-manipulation"
-                            aria-label="API Key 操作"
-                            title="API Key 操作"
-                          >
-                            <KeyRound className="size-4" />
-                          </Button>
-                        </DropdownMenuTrigger>
-                        <DropdownMenuContent
-                          portalContainer={dialogContentElement}
-                          align="end"
-                          sideOffset={6}
-                          className="z-[70]"
-                          onCloseAutoFocus={(event) => event.preventDefault()}
-                        >
-                          <DropdownMenuItem className="cursor-pointer py-2" onSelect={() => onAPIKeyAction(channel, rate, "create")}>
-                            <Plus className="size-4" />
-                            新建到此分组
-                          </DropdownMenuItem>
-                          <DropdownMenuItem className="cursor-pointer py-2" onSelect={() => onAPIKeyAction(channel, rate, "migrate")}>
-                            <ArrowRightLeft className="size-4" />
-                            将现有 API Key 移到此分组
-                          </DropdownMenuItem>
-                        </DropdownMenuContent>
-                      </DropdownMenu>
-                    </TableCell>
-                  </TableRow>
-                ))
+    <Tooltip delayDuration={150}>
+      <TooltipTrigger asChild>
+        <div className="flex max-w-56 cursor-default flex-wrap items-center gap-1">
+          {visible.map((r) => (
+            <span
+              key={r.id}
+              className={cn(
+                "inline-flex max-w-32 items-center gap-1 rounded px-1.5 py-0.5 text-[10px] ring-1 ring-inset",
+                ratioTone(r.ratio),
               )}
-            </TableBody>
-          </Table>
-        </ScrollArea>
-      </DialogContent>
-    </Dialog>
+            >
+              <span className="truncate font-medium">{r.model_name}</span>
+              <span className="shrink-0 tabular-nums">{formatRatio(r.ratio)}</span>
+            </span>
+          ))}
+          {rest > 0 ? (
+            <span className="inline-flex items-center rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground ring-1 ring-inset ring-border">
+              +{rest}
+            </span>
+          ) : null}
+        </div>
+      </TooltipTrigger>
+      <TooltipContent side="top" className="max-w-xs text-xs">
+        <p className="mb-1 font-medium">{rates.length} 个分组</p>
+        <div className="space-y-0.5">
+          {rates.map((r) => (
+            <div key={r.id} className="flex items-center justify-between gap-4">
+              <span className="truncate">{r.model_name}</span>
+              <span className="shrink-0 tabular-nums">{formatRatio(r.ratio)}</span>
+            </div>
+          ))}
+        </div>
+      </TooltipContent>
+    </Tooltip>
   )
 }
 
@@ -520,11 +336,11 @@ function SyncProgressStrip({ state }: { state: ChannelSyncState }) {
   return (
     <div
       className={cn(
-        "mt-3 rounded-lg border border-border bg-muted/30 px-3 py-2.5",
+        "mt-3 rounded-none border border-border bg-muted/30 px-3 py-2.5",
         // 入场：上方滑入 + 淡入
         "animate-in fade-in slide-in-from-top-1 duration-300",
         // 出场：和 scheduleHide 里的 500ms 对齐
-        "transition-all duration-500 ease-out",
+        "transition-[opacity,transform] duration-500 ease-out",
         state.fading ? "-translate-y-0.5 opacity-0" : "opacity-100",
       )}
     >
@@ -572,20 +388,28 @@ function SyncProgressStrip({ state }: { state: ChannelSyncState }) {
   )
 }
 
-export function ChannelCards() {
-  const { data: channels, loading: channelsLoading } = useChannels()
+export function ChannelCards({ variant = "cards" }: { variant?: "cards" | "table" }) {
+  const { data: channels, loading: channelsLoading, error: channelsError } = useChannels()
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState<ChannelPageSize>(9)
-  const pageQuery = useChannelsPage(page, pageSize === "all" ? -1 : pageSize)
+  const pageQuery = useChannelsPage(
+    page,
+    pageSize === "all" ? -1 : pageSize,
+    variant === "cards",
+  )
   const refresh = useTriggerRefresh()
   const { confirm, dialog: confirmDialog } = useConfirm()
   const [editing, setEditing] = useState<Channel | null>(null)
   const [creating, setCreating] = useState(false)
-  const [groupsOpen, setGroupsOpen] = useState(false)
   const [redeeming, setRedeeming] = useState<Channel | null>(null)
   const [recharging, setRecharging] = useState<Channel | null>(null)
-  const [apiKeyDialog, setAPIKeyDialog] = useState<ChannelAPIKeyDialogState | null>(null)
+  const [apiKeyChannel, setAPIKeyChannel] = useState<Channel | null>(null)
   const [busyAction, setBusyAction] = useState<string | null>(null)
+  const [tableQuery, setTableQuery] = useState("")
+  const [tableType, setTableType] = useState<"all" | Channel["type"]>("all")
+  const [tableStatus, setTableStatus] = useState<ChannelStatusFilter>("all")
+  const [tableSortKey, setTableSortKey] = useState<ChannelTableSortKey>("name")
+  const [tableSortDir, setTableSortDir] = useState<SortDir>("asc")
   // 每个渠道当前 sync 进度（最新一条事件） + 历史事件
   const [syncState, setSyncState] = useState<Record<number, ChannelSyncState>>({})
   const [bulkSync, setBulkSync] = useState<BulkSyncState>({ running: false, completed: 0, total: 0 })
@@ -593,6 +417,10 @@ export function ChannelCards() {
   const channelPage = pageQuery.data
   const visibleChannels = channelPage?.items ?? []
   const totalChannels = channelPage?.total ?? 0
+  // 一次批量拉当前可见渠道的倍率：卡片模式拉当前页，表格模式拉全量（表格行都可见）
+  const ratesMap = useChannelRatesMap(
+    (variant === "cards" ? visibleChannels : channels ?? []).map((c) => c.id),
+  )
   const pageSizeAll = pageSize === "all"
   const totalPages = pageSizeAll ? 1 : (channelPage?.pages ?? 1)
   const currentPage = pageSizeAll ? 1 : Math.min(page, totalPages)
@@ -600,6 +428,61 @@ export function ChannelCards() {
   const rangeStart = totalChannels === 0 ? 0 : (currentPage - 1) * effectivePageSize + 1
   const rangeEnd = Math.min((currentPage - 1) * effectivePageSize + visibleChannels.length, totalChannels)
   const pagerNumbers = pageNumbers(currentPage, totalPages)
+  const tableChannels = useMemo(() => {
+    const query = tableQuery.trim().toLowerCase()
+    // 数值列（余额/今日消费）统一让空值排在最后，与排序方向无关。
+    const byNumber = (a: number | null | undefined, b: number | null | undefined) => {
+      if (a == null && b == null) return 0
+      if (a == null) return 1
+      if (b == null) return -1
+      const diff = a - b
+      return tableSortDir === "asc" ? diff : -diff
+    }
+    return [...(channels ?? [])]
+      .filter((channel) => {
+        if (tableType !== "all" && channel.type !== tableType) return false
+        if (tableStatus === "paused" && channel.monitor_enabled) return false
+        if (
+          tableStatus !== "all" &&
+          tableStatus !== "paused" &&
+          (!channel.monitor_enabled || statusOf(channel) !== tableStatus)
+        ) {
+          return false
+        }
+        if (!query) return true
+        // 搜索同时覆盖该渠道的分组名（批量倍率数据未返回时视为无分组）。
+        const groupNames = (ratesMap.data?.[String(channel.id)] ?? []).map((r) => r.model_name)
+        return [channel.name, channel.site_url, channel.username, channelTypeLabel(channel.type), ...groupNames]
+          .some((value) => value.toLowerCase().includes(query))
+      })
+      .sort((a, b) => {
+        switch (tableSortKey) {
+          case "balance":
+            return byNumber(a.last_balance, b.last_balance)
+          case "today_cost":
+            return byNumber(a.today_cost, b.today_cost)
+          case "updated": {
+            const diff = new Date(a.last_balance_at ?? a.updated_at).getTime()
+              - new Date(b.last_balance_at ?? b.updated_at).getTime()
+            return tableSortDir === "asc" ? diff : -diff
+          }
+          default: {
+            const diff = a.name.localeCompare(b.name, "zh-CN")
+            return tableSortDir === "asc" ? diff : -diff
+          }
+        }
+      })
+  }, [channels, ratesMap.data, tableQuery, tableSortDir, tableSortKey, tableStatus, tableType])
+
+  function toggleTableSort(key: ChannelTableSortKey) {
+    // 再次点击当前列翻转方向；切换到新列时渠道名默认升序，数值/时间列默认降序（大额、最新在前）。
+    if (tableSortKey === key) {
+      setTableSortDir((dir) => (dir === "asc" ? "desc" : "asc"))
+    } else {
+      setTableSortKey(key)
+      setTableSortDir(key === "name" ? "asc" : "desc")
+    }
+  }
 
   // 成功后自动消失需要的两段定时器：先 5s 显示，再 500ms 过渡（与 strip 的 transition-opacity duration-500 对齐）。
   const hideTimers = useRef<Map<number, ReturnType<typeof setTimeout>>>(new Map())
@@ -789,14 +672,22 @@ export function ChannelCards() {
   return (
     <section>
       <div className="mb-3 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-        <div className="flex items-baseline gap-3">
-          <h2 className="text-base font-semibold text-foreground">{"渠道"}</h2>
-          <p className="text-xs text-muted-foreground">{"实时健康、余额与同步状态"}</p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2 sm:gap-3">
-          <span className="text-xs text-muted-foreground">
-            {totalChannels}{" 个渠道"}
+        {variant === "cards" ? (
+          <div className="flex items-baseline gap-3">
+            <h2 className="text-base font-semibold text-foreground">{"渠道"}</h2>
+            <p className="text-xs text-muted-foreground">{"实时健康、余额与同步状态"}</p>
+          </div>
+        ) : (
+          <span className="text-xs text-muted-foreground tabular-nums">
+            显示 {tableChannels.length} / {channels?.length ?? 0} 个渠道
           </span>
+        )}
+        <div className="flex flex-wrap items-center gap-2 sm:gap-3">
+          {variant === "cards" ? (
+            <span className="text-xs text-muted-foreground">
+              {totalChannels}{" 个渠道"}
+            </span>
+          ) : null}
           <Button
             variant="outline"
             size="sm"
@@ -811,11 +702,12 @@ export function ChannelCards() {
             variant="outline"
             size="sm"
             className="gap-1.5 text-xs"
-            disabled={channelsLoading || totalChannels === 0}
-            onClick={() => setGroupsOpen(true)}
+            asChild
           >
-            <Tags className="size-3.5" />
-            {"分组"}
+            <Link to="/groups">
+              <Tags className="size-3.5" />
+              {"分组"}
+            </Link>
           </Button>
           <Button
             size="sm"
@@ -831,7 +723,241 @@ export function ChannelCards() {
         </div>
       </div>
 
-      {pageQuery.loading && !channelPage ? (
+      {variant === "table" ? (
+        <div className="mb-3 grid gap-2 sm:grid-cols-[minmax(0,1fr)_10rem_10rem]">
+          <div className="relative min-w-0">
+            <Search className="pointer-events-none absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
+            <Input
+              value={tableQuery}
+              onChange={(event) => setTableQuery(event.target.value)}
+              placeholder="搜索渠道名称、地址、账号或分组"
+              className="h-9 pl-8 text-xs"
+            />
+          </div>
+          <Select
+            value={tableType}
+            onValueChange={(value) => setTableType(value as "all" | Channel["type"])}
+          >
+            <SelectTrigger className="h-9 w-full text-xs">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">全部类型</SelectItem>
+              <SelectItem value="newapi">NewAPI</SelectItem>
+              <SelectItem value="sub2api">Sub2API</SelectItem>
+            </SelectContent>
+          </Select>
+          <Select
+            value={tableStatus}
+            onValueChange={(value) => setTableStatus(value as ChannelStatusFilter)}
+          >
+            <SelectTrigger className="h-9 w-full text-xs">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">全部状态</SelectItem>
+              <SelectItem value="healthy">健康</SelectItem>
+              <SelectItem value="low">低余额</SelectItem>
+              <SelectItem value="failed">采集失败</SelectItem>
+              <SelectItem value="idle">尚未采集</SelectItem>
+              <SelectItem value="paused">已暂停</SelectItem>
+            </SelectContent>
+          </Select>
+        </div>
+      ) : null}
+
+      {variant === "table" && channelsLoading && !channels ? (
+        <p className="rounded-lg border border-dashed border-border px-4 py-8 text-center text-sm text-muted-foreground">
+          {"加载中…"}
+        </p>
+      ) : variant === "table" && channelsError && !channels ? (
+        <p className="rounded-lg border border-danger/30 bg-danger/5 px-4 py-8 text-center text-sm text-danger">
+          {channelsError}
+        </p>
+      ) : variant === "table" ? (
+        <div className="overflow-x-auto rounded-lg border border-border bg-background">
+          <Table className="min-w-[880px] text-xs xl:min-w-[1060px]">
+            <TableHeader>
+              <TableRow>
+                <SortableHead label="渠道" sortKey="name" activeKey={tableSortKey} dir={tableSortDir} onSort={toggleTableSort} className="h-10" />
+                <TableHead className="h-10">类型</TableHead>
+                <TableHead className="h-10">分组</TableHead>
+                <TableHead className="hidden h-10 xl:table-cell">站点地址</TableHead>
+                <SortableHead label="余额" sortKey="balance" activeKey={tableSortKey} dir={tableSortDir} onSort={toggleTableSort} className="h-10 text-right [&>button]:justify-end" />
+                <SortableHead label="今日 / 累计消费" sortKey="today_cost" activeKey={tableSortKey} dir={tableSortDir} onSort={toggleTableSort} className="h-10 text-right [&>button]:justify-end" />
+                <TableHead className="h-10">状态</TableHead>
+                <SortableHead label="最近同步" sortKey="updated" activeKey={tableSortKey} dir={tableSortDir} onSort={toggleTableSort} className="h-10 text-right [&>button]:justify-end" />
+                <TableHead className="sticky right-0 z-10 h-10 bg-background text-right shadow-[-8px_0_12px_-12px_rgba(0,0,0,0.35)]">
+                  操作
+                </TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {tableChannels.length === 0 ? (
+                <TableStateRow colSpan={9} variant="empty">
+                  {(channels?.length ?? 0) === 0 ? "还没有任何渠道。" : "没有匹配的渠道。"}
+                </TableStateRow>
+              ) : (
+                tableChannels.map((channel) => {
+                  const status = statusOf(channel)
+                  const meta = statusMap[status]
+                  const syncing = syncState[channel.id]?.running
+                  return (
+                    <TableRow key={channel.id} className="h-14">
+                      <TableCell>
+                        <div className="max-w-48">
+                          <p className="truncate font-medium text-foreground">{channel.name}</p>
+                          <p className="truncate text-[11px] text-muted-foreground">{channel.username || "未配置账号"}</p>
+                          {syncState[channel.id]?.latest ? (
+                            <p className={cn("mt-0.5 truncate text-[10px]", syncState[channel.id]?.finalOk === false ? "text-danger" : "text-muted-foreground")}>
+                              {syncState[channel.id]?.latest?.message}
+                            </p>
+                          ) : null}
+                        </div>
+                      </TableCell>
+                      <TableCell>
+                        <ChannelTypeBadge type={channel.type} />
+                      </TableCell>
+                      <TableCell>
+                        <GroupsCell rates={ratesMap.data?.[String(channel.id)]} />
+                      </TableCell>
+                      <TableCell className="hidden xl:table-cell">
+                        <a
+                          href={channel.site_url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex max-w-56 items-center gap-1 text-muted-foreground hover:text-foreground"
+                        >
+                          <span className="truncate">{channel.site_url}</span>
+                          <ExternalLink className="size-3 shrink-0" />
+                        </a>
+                      </TableCell>
+                      <TableCell className="text-right font-medium tabular-nums">
+                        {money(channel.last_balance)}
+                      </TableCell>
+                      <TableCell className="text-right tabular-nums">
+                        <span className="font-medium text-foreground">{money(channel.today_cost)}</span>
+                        <span className="mx-1 text-muted-foreground">/</span>
+                        <span className="text-muted-foreground">{money(channel.total_cost)}</span>
+                      </TableCell>
+                      <TableCell>
+                        <div className="space-y-1">
+                          <span className={cn(
+                            "inline-flex rounded-full px-2 py-0.5 text-[10px] font-medium ring-1 ring-inset",
+                            channel.monitor_enabled ? meta.cls : "bg-warning/10 text-warning ring-warning/20",
+                          )}>
+                            {channel.monitor_enabled ? statusLabel(channel, status) : "已暂停"}
+                          </span>
+                          {channel.last_error ? (
+                            <p className="max-w-40 truncate text-[10px] text-danger" title={channel.last_error}>
+                              {channel.last_error}
+                            </p>
+                          ) : null}
+                        </div>
+                      </TableCell>
+                      <TableCell className="text-right text-muted-foreground tabular-nums">
+                        {relativeTime(channel.last_balance_at ?? channel.updated_at)}
+                      </TableCell>
+                      <TableCell className="sticky right-0 z-10 bg-background shadow-[-8px_0_12px_-12px_rgba(0,0,0,0.35)]">
+                        <div className="flex justify-end gap-1">
+                          <Tooltip delayDuration={150}>
+                            <TooltipTrigger asChild>
+                              <Button
+                                variant="ghost"
+                                size="icon"
+                                className="size-10"
+                                disabled={!!syncing || anySyncRunning}
+                                onClick={() => startStream(channel, "sync")}
+                                aria-label={`同步 ${channel.name}`}
+                              >
+                                <RefreshCw className={cn("size-4", syncing && "animate-spin")} />
+                              </Button>
+                            </TooltipTrigger>
+                            <TooltipContent>同步渠道</TooltipContent>
+                          </Tooltip>
+                          <DropdownMenu>
+                            <DropdownMenuTrigger asChild>
+                              <Button variant="ghost" size="icon" className="size-10" aria-label={`${channel.name} 操作`}>
+                                <MoreHorizontal className="size-4" />
+                              </Button>
+                            </DropdownMenuTrigger>
+                            <DropdownMenuContent align="end" className="w-44">
+                              <DropdownMenuItem disabled={!!syncing || anySyncRunning} onSelect={() => startStream(channel, "test-login")}>
+                                <LogIn className="size-3.5" />测试登录
+                              </DropdownMenuItem>
+                              <DropdownMenuItem onSelect={() => setRecharging(channel)}>
+                                <CreditCard className="size-3.5" />充值
+                              </DropdownMenuItem>
+                              <DropdownMenuItem onSelect={() => setRedeeming(channel)}>
+                                <Gift className="size-3.5" />兑换
+                              </DropdownMenuItem>
+                              <DropdownMenuItem onSelect={() => setAPIKeyChannel(channel)}>
+                                <KeyRound className="size-3.5" />密钥
+                              </DropdownMenuItem>
+                              <DropdownMenuItem onSelect={() => { setEditing(channel); setCreating(true) }}>
+                                <Pencil className="size-3.5" />编辑
+                              </DropdownMenuItem>
+                              <DropdownMenuSeparator />
+                              <DropdownMenuItem
+                                disabled={busyAction === `toggle-${channel.id}`}
+                                onSelect={() => void withBusy(`toggle-${channel.id}`, () =>
+                                  apiFetch(`/channels/${channel.id}/${channel.monitor_enabled ? "disable" : "enable"}`, { method: "POST" }),
+                                )}
+                              >
+                                {channel.monitor_enabled ? <Pause className="size-3.5" /> : <Play className="size-3.5" />}
+                                {channel.monitor_enabled ? "暂停监控" : "恢复监控"}
+                              </DropdownMenuItem>
+                              <DropdownMenuItem
+                                disabled={busyAction === `clear-login-${channel.id}`}
+                                onSelect={async (event) => {
+                                  event.preventDefault()
+                                  const ok = await confirm({
+                                    title: `清空 ${channel.name} 的登录信息？`,
+                                    description: "将清空缓存会话和已保存的 Token；账号密码本身不会删除。",
+                                    confirmLabel: "清空",
+                                    destructive: true,
+                                  })
+                                  if (!ok) return
+                                  void withBusy(`clear-login-${channel.id}`, async () => {
+                                    await apiFetch(`/channels/${channel.id}/clear-login-info`, { method: "POST" })
+                                    toast.success("已清空登录信息")
+                                  })
+                                }}
+                              >
+                                <XCircle className="size-3.5" />清空登录信息
+                              </DropdownMenuItem>
+                              <DropdownMenuSeparator />
+                              <DropdownMenuItem
+                                variant="destructive"
+                                disabled={busyAction === `delete-${channel.id}`}
+                                onSelect={async (event) => {
+                                  event.preventDefault()
+                                  const ok = await confirm({
+                                    title: `删除渠道 ${channel.name}？`,
+                                    description: "删除后余额历史、倍率快照与登录凭据都将一并清除，且无法恢复。",
+                                    confirmLabel: "删除",
+                                    destructive: true,
+                                  })
+                                  if (!ok) return
+                                  void withBusy(`delete-${channel.id}`, () =>
+                                    apiFetch(`/channels/${channel.id}`, { method: "DELETE" }),
+                                  )
+                                }}
+                              >
+                                <Trash2 className="size-3.5" />删除
+                              </DropdownMenuItem>
+                            </DropdownMenuContent>
+                          </DropdownMenu>
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                  )
+                })
+              )}
+            </TableBody>
+          </Table>
+        </div>
+      ) : pageQuery.loading && !channelPage ? (
         <p className="rounded-lg border border-dashed border-border px-4 py-8 text-center text-sm text-muted-foreground">
           {"加载中…"}
         </p>
@@ -861,16 +987,7 @@ export function ChannelCards() {
                   <div className="flex items-start justify-between gap-3">
                     <div className="flex min-w-0 flex-wrap items-center gap-2">
                       <span className="truncate text-sm font-semibold text-foreground">{c.name}</span>
-                      <span
-                        className={cn(
-                          "inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-medium ring-1 ring-inset",
-                          c.type === "newapi"
-                            ? "bg-brand/10 text-brand ring-brand/20"
-                            : "bg-sky-500/10 text-sky-700 ring-sky-500/25 dark:text-sky-300",
-                        )}
-                      >
-                        {channelTypeLabel(c.type)}
-                      </span>
+                      <ChannelTypeBadge type={c.type} />
                       {!c.monitor_enabled ? (
                         <span className="inline-flex items-center rounded bg-warning/10 px-1.5 py-0.5 text-[10px] font-medium text-warning ring-1 ring-inset ring-warning/20">
                           {"已暂停"}
@@ -935,7 +1052,7 @@ export function ChannelCards() {
                         </Tooltip>
                         <span className="text-[10px] text-muted-foreground">/</span>
                         <span className={cn("inline-flex shrink-0 items-center rounded-full px-1.5 py-0.5 text-[10px] font-medium ring-1 ring-inset", meta.cls)}>
-                          {meta.label}
+                          {statusLabel(c, status)}
                         </span>
                       </div>
                     </StatTile>
@@ -949,7 +1066,7 @@ export function ChannelCards() {
                     ) : null}
                   </div>
 
-                  <InlineRates channelID={c.id} />
+                  <InlineRates rates={ratesMap.data?.[String(c.id)]} />
 
                   <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3">
                     <Button
@@ -996,7 +1113,7 @@ export function ChannelCards() {
                       variant="outline"
                       size="sm"
                       className="gap-1 text-xs"
-                      onClick={() => setAPIKeyDialog({ channel: c })}
+                      onClick={() => setAPIKeyChannel(c)}
                     >
                       <KeyRound className="size-3" />
                       {"密钥"}
@@ -1199,25 +1316,6 @@ export function ChannelCards() {
         channel={editing}
       />
 
-      <ChannelGroupsDialog
-        open={groupsOpen}
-        onOpenChange={setGroupsOpen}
-        channels={channels ?? []}
-        nestedDialogOpen={apiKeyDialog != null}
-        onAPIKeyAction={(channel, rate, type) => {
-          setAPIKeyDialog({
-            channel,
-            initialAction: {
-              type,
-              targetGroup: {
-                id: rate.remote_group_id ?? null,
-                name: rate.model_name,
-              },
-            },
-          })
-        }}
-      />
-
       <ChannelRedeemDialog
         open={redeeming != null}
         onOpenChange={(v) => {
@@ -1238,12 +1336,11 @@ export function ChannelCards() {
       />
 
       <ChannelAPIKeysDialog
-        open={apiKeyDialog != null}
+        open={apiKeyChannel != null}
         onOpenChange={(v) => {
-          if (!v) setAPIKeyDialog(null)
+          if (!v) setAPIKeyChannel(null)
         }}
-        channel={apiKeyDialog?.channel ?? null}
-        initialAction={apiKeyDialog?.initialAction}
+        channel={apiKeyChannel}
       />
 
       {confirmDialog}

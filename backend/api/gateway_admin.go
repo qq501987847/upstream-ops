@@ -3,6 +3,8 @@
 package api
 
 import (
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -48,6 +50,7 @@ func registerGatewayAdmin(g *gin.RouterGroup, d *Deps) {
 		gp.POST("/keys/:id/reveal", func(c *gin.Context) { revealGatewayKey(c, d) })
 
 		// route ops
+		gp.GET("/routes/:id/models", func(c *gin.Context) { discoverGatewayRouteModels(c, d) })
 		gp.POST("/routes/:id/clear-pause", func(c *gin.Context) { clearGatewayRoutePause(c, d) })
 
 		// providers（直连渠道）— options 须在 :id 之前注册
@@ -377,6 +380,22 @@ func syncGatewayGroupModels(c *gin.Context, d *Deps) {
 	c.JSON(http.StatusOK, res)
 }
 
+func discoverGatewayRouteModels(c *gin.Context, d *Deps) {
+	id, err := parseUintParam(c, "id")
+	if err != nil || id == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid id"})
+		return
+	}
+	result, err := d.Gateway.DiscoverRouteModels(c.Request.Context(), id)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	// 上游不可用、缺密钥或路由禁用仍返回 200 结果，便于前端展示 skip/error 原因；
+	// 只有路由/组不存在等本地配置错误才走上面的 400。
+	c.JSON(http.StatusOK, result)
+}
+
 func testGatewayGroupModel(c *gin.Context, d *Deps) {
 	id, err := parseUintParam(c, "id")
 	if err != nil {
@@ -642,12 +661,20 @@ func cleanupGatewayUsage(c *gin.Context, d *Deps) {
 }
 
 func listGatewayPrices(c *gin.Context, d *Deps) {
+	if d.ModelPrices == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "model price repository unavailable"})
+		return
+	}
 	list, err := d.ModelPrices.List()
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"items": list})
+	items := make([]gatewayPriceResponse, 0, len(list))
+	for _, item := range list {
+		items = append(items, makeGatewayPriceResponse(item))
+	}
+	c.JSON(http.StatusOK, gin.H{"items": items})
 }
 
 func listGatewayDefaultPrices(c *gin.Context, d *Deps) {
@@ -660,23 +687,36 @@ func listGatewayDefaultPrices(c *gin.Context, d *Deps) {
 }
 
 func upsertGatewayPrice(c *gin.Context, d *Deps) {
-	var item storage.ModelPriceOverride
-	if err := c.ShouldBindJSON(&item); err != nil {
+	if d.ModelPrices == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "model price repository unavailable"})
+		return
+	}
+	var in gatewayPriceRequest
+	if err := c.ShouldBindJSON(&in); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	if strings.TrimSpace(item.ModelName) == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "model_name is required"})
+	item, err := in.toStorage()
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	if err := gateway.NormalizeModelPriceOverride(&item); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
 	if err := d.ModelPrices.Upsert(&item); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	c.JSON(http.StatusOK, item)
+	c.JSON(http.StatusOK, makeGatewayPriceResponse(item))
 }
 
 func deleteGatewayPrice(c *gin.Context, d *Deps) {
+	if d.ModelPrices == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "model price repository unavailable"})
+		return
+	}
 	id, err := parseUintParam(c, "id")
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid id"})
@@ -687,6 +727,95 @@ func deleteGatewayPrice(c *gin.Context, d *Deps) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true})
+}
+
+// gatewayPriceRequest deliberately accepts both *_json strings (the storage
+// representation used by older clients) and typed JSON arrays. The latter is
+// easier to use from scripts and the admin UI.
+type gatewayPriceRequest struct {
+	ID                         uint            `json:"id"`
+	ModelName                  string          `json:"model_name"`
+	InputPricePerToken         float64         `json:"input_price_per_token"`
+	OutputPricePerToken        float64         `json:"output_price_per_token"`
+	CacheCreationPricePerToken float64         `json:"cache_creation_price_per_token"`
+	CacheReadPricePerToken     float64         `json:"cache_read_price_per_token"`
+	Currency                   string          `json:"currency"`
+	TiersJSON                  json.RawMessage `json:"tiers_json"`
+	Tiers                      json.RawMessage `json:"tiers"`
+	PeakWindowsJSON            json.RawMessage `json:"peak_windows_json"`
+	PeakWindows                json.RawMessage `json:"peak_windows"`
+	Enabled                    *bool           `json:"enabled"`
+}
+
+func rawPriceJSON(primary, alias json.RawMessage) (string, error) {
+	raw := primary
+	if len(raw) == 0 || string(raw) == "null" {
+		raw = alias
+	}
+	if len(raw) == 0 || string(raw) == "null" {
+		return "[]", nil
+	}
+	// Keep compatibility with callers that send a JSON document encoded as a
+	// string, e.g. {"tiers_json":"[...]"}.
+	var encoded string
+	if len(raw) > 0 && raw[0] == '"' {
+		if err := json.Unmarshal(raw, &encoded); err != nil {
+			return "", err
+		}
+		if strings.TrimSpace(encoded) == "" {
+			return "[]", nil
+		}
+		raw = json.RawMessage(encoded)
+	}
+	var value json.RawMessage
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return "", err
+	}
+	return string(value), nil
+}
+
+func (in gatewayPriceRequest) toStorage() (storage.ModelPriceOverride, error) {
+	tiers, err := rawPriceJSON(in.TiersJSON, in.Tiers)
+	if err != nil {
+		return storage.ModelPriceOverride{}, fmt.Errorf("invalid tiers: %w", err)
+	}
+	peaks, err := rawPriceJSON(in.PeakWindowsJSON, in.PeakWindows)
+	if err != nil {
+		return storage.ModelPriceOverride{}, fmt.Errorf("invalid peak_windows: %w", err)
+	}
+	enabled := true
+	if in.Enabled != nil {
+		enabled = *in.Enabled
+	}
+	return storage.ModelPriceOverride{
+		ID:                         in.ID,
+		ModelName:                  in.ModelName,
+		InputPricePerToken:         in.InputPricePerToken,
+		OutputPricePerToken:        in.OutputPricePerToken,
+		CacheCreationPricePerToken: in.CacheCreationPricePerToken,
+		CacheReadPricePerToken:     in.CacheReadPricePerToken,
+		Currency:                   in.Currency,
+		TiersJSON:                  tiers,
+		PeakWindowsJSON:            peaks,
+		Enabled:                    enabled,
+	}, nil
+}
+
+type gatewayPriceResponse struct {
+	storage.ModelPriceOverride
+	Tiers       []gateway.PricingTier     `json:"tiers"`
+	PeakWindows []gateway.PeakPriceWindow `json:"peak_windows"`
+}
+
+func makeGatewayPriceResponse(item storage.ModelPriceOverride) gatewayPriceResponse {
+	out := gatewayPriceResponse{ModelPriceOverride: item, Tiers: []gateway.PricingTier{}, PeakWindows: []gateway.PeakPriceWindow{}}
+	if strings.TrimSpace(item.TiersJSON) != "" && strings.TrimSpace(item.TiersJSON) != "[]" {
+		_ = json.Unmarshal([]byte(item.TiersJSON), &out.Tiers)
+	}
+	if strings.TrimSpace(item.PeakWindowsJSON) != "" && strings.TrimSpace(item.PeakWindowsJSON) != "[]" {
+		_ = json.Unmarshal([]byte(item.PeakWindowsJSON), &out.PeakWindows)
+	}
+	return out
 }
 
 func parseUintParam(c *gin.Context, name string) (uint, error) {

@@ -51,8 +51,10 @@ RUN CGO_ENABLED=0 GOOS=linux go build \
 # ---------- Stage 3: 运行时 ----------
 FROM alpine:3.20
 RUN apk add --no-cache ca-certificates tzdata wget && \
-    mkdir -p /app/data
+    mkdir -p /var/lib/upstream-ops
 WORKDIR /app
 COPY --from=go-builder /out/upstream-ops /usr/local/bin/upstream-ops
+COPY scripts/docker-entrypoint.sh /usr/local/bin/upstream-ops-entrypoint
+RUN chmod 0755 /usr/local/bin/upstream-ops-entrypoint
 EXPOSE 8418
-ENTRYPOINT ["upstream-ops"]
+ENTRYPOINT ["/usr/local/bin/upstream-ops-entrypoint"]

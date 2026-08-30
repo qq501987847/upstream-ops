@@ -8,12 +8,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"net/http"
 	"net/url"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/connector"
@@ -27,6 +29,23 @@ func init() {
 // Client NewAPI connector 实现。
 type Client struct {
 	http *resty.Client
+
+	// —— 共享 Transport 组合键 ——
+	// Transport 取自 connector 包的共享池（按 (代理, 跳过证书校验) 组合共享，
+	// 池内实例只读），这里记录本实例当前生效的组合：SetProxy 与
+	// SetTLSInsecureSkipVerify 任一被调用时按最新组合整体换用对应池内实例，
+	// 绝不通过 resty 的 SetProxy / TLS 接口原地修改共享 Transport。
+	proxyURL    string
+	tlsInsecure bool
+
+	// —— 实例内请求缓存 ——
+	// connector.For 每次都返回全新实例（monitor.prepare / channel 各入口均按次创建），
+	// 实例只存活一次采集或一次 API 调用，缓存不会跨周期变陈旧，也不会跨渠道复用。
+	// 同一采集周期内 CheckAuth / GetBalance / GetCosts 会重复拉 /api/status 与
+	// /api/user/self，这里按站点/凭据记忆化，砍掉翻倍的上游请求。
+	cacheMu     sync.Mutex
+	statusCache map[string][]byte // /api/status 的 data，按站点缓存（quota_per_unit/price 近乎静态配置）
+	selfCache   map[string][]byte // /api/user/self 的 data，按“站点+凭据”缓存，换 session 自动失效
 }
 
 func New() *Client {
@@ -34,6 +53,10 @@ func New() *Client {
 		SetTimeout(30*time.Second).
 		SetHeader("User-Agent", "upstream-ops/0.1").
 		SetHeader("Accept", "application/json")
+	// 只复用 Transport 配置模板，不跨采集周期复用底层连接池。
+	// 某些 Cloudflare HTTP/2 连接会保持 TCP 存活却不再响应新 stream；
+	// 跨周期共享会让后续 token 校验持续卡在 awaiting response headers。
+	c.SetTransport(connector.SharedTransport(false).Clone())
 	return &Client{http: c}
 }
 
@@ -41,7 +64,14 @@ func (c *Client) SetProxy(proxyURL string) {
 	if strings.TrimSpace(proxyURL) == "" {
 		return
 	}
-	c.http.SetProxy(proxyURL)
+	transport, err := connector.SharedProxyTransport(proxyURL, c.tlsInsecure)
+	if err != nil {
+		// 对齐 resty.SetProxy 对非法代理地址的处理：记录错误并保持现有 Transport。
+		slog.Error("newapi: 代理地址无效，忽略代理设置", "proxy", proxyURL, "err", err)
+		return
+	}
+	c.proxyURL = proxyURL
+	c.http.SetTransport(transport.Clone())
 }
 
 func (c *Client) SetHTTPConfig(cfg connector.HTTPConfig) {
@@ -53,6 +83,26 @@ func (c *Client) SetHTTPConfig(cfg connector.HTTPConfig) {
 	}
 }
 
+func (c *Client) SetBrowserSession(userAgent, cookieHeader string) {
+	if ua := strings.TrimSpace(userAgent); ua != "" {
+		c.http.SetHeader("User-Agent", ua)
+	}
+	if cookie := strings.TrimSpace(cookieHeader); cookie != "" {
+		c.http.SetHeader("Cookie", cookie)
+	}
+}
+
+func (c *Client) SetTLSInsecureSkipVerify(skip bool) {
+	transport, err := connector.SharedProxyTransport(c.proxyURL, skip)
+	if err != nil {
+		// c.proxyURL 要么为空要么已在 SetProxy 中校验通过，理论上不会到这里；防御性记录。
+		slog.Error("newapi: 获取共享 transport 失败", "proxy", c.proxyURL, "err", err)
+		return
+	}
+	c.tlsInsecure = skip
+	c.http.SetTransport(transport.Clone())
+}
+
 // newapiResp NewAPI 统一响应外壳：{ success, message, data }。
 type newapiResp struct {
 	Success bool            `json:"success"`
@@ -61,7 +111,7 @@ type newapiResp struct {
 }
 
 func (c *Client) GetTurnstileSiteKey(ctx context.Context, ch *connector.Channel) (string, error) {
-	body, err := c.getJSON(ctx, strings.TrimRight(ch.SiteURL, "/")+"/api/status", nil)
+	body, err := c.getJSON(ctx, ch.APIURL()+"/api/status", nil)
 	if err != nil {
 		return "", fmt.Errorf("newapi status: %w", err)
 	}
@@ -79,7 +129,7 @@ func (c *Client) GetTurnstileSiteKey(ctx context.Context, ch *connector.Channel)
 }
 
 func (c *Client) Login(ctx context.Context, ch *connector.Channel) (*connector.AuthSession, error) {
-	site := strings.TrimRight(ch.SiteURL, "/")
+	site := ch.APIURL()
 	body := map[string]any{
 		"username": ch.Username,
 		"password": ch.Password,
@@ -139,8 +189,81 @@ func (c *Client) CheckAuth(ctx context.Context, ch *connector.Channel, session *
 	if session == nil || !newAPIHasAuth(session) {
 		return errors.New("missing newapi credential: 需要提供 Cookie 或系统访问令牌")
 	}
-	_, err := c.getJSON(ctx, strings.TrimRight(ch.SiteURL, "/")+"/api/user/self", session)
-	return err
+	site := ch.APIURL()
+	// CheckAuth 必须真实外呼确认凭据有效，因此不读缓存；
+	// 但成功响应写穿缓存，供同实例随后的 GetBalance / GetCosts 复用，省一次 /api/user/self。
+	body, err := c.getJSON(ctx, site+"/api/user/self", session)
+	if err != nil {
+		return err
+	}
+	c.cacheMu.Lock()
+	c.storeSelfCacheLocked(newAPISelfCacheKey(site, session), body)
+	c.cacheMu.Unlock()
+	return nil
+}
+
+// newAPISelfCacheKey 计算 /api/user/self 缓存键：站点 + 全部凭据字段。
+// EnsureSession 可能在实例存活期内刷新 session（CheckAuth 失败 → 刷新 → 重试），
+// 凭据一变键就变，绝不会把旧凭据的响应错配给新 session。
+func newAPISelfCacheKey(site string, session *connector.AuthSession) string {
+	cookie, token, userID := "", "", ""
+	if session != nil {
+		cookie, token, userID = session.Cookie, session.AccessToken, session.UserID
+	}
+	return site + "\x00" + cookie + "\x00" + token + "\x00" + userID
+}
+
+// fetchStatusCached 拉取 /api/status 的 data，同一实例内按站点只发一次请求。
+// 持锁期间外呼：并发时只有第一个调用者真正发请求，其余等待后直接复用结果。
+func (c *Client) fetchStatusCached(ctx context.Context, site string) ([]byte, error) {
+	c.cacheMu.Lock()
+	defer c.cacheMu.Unlock()
+	if body, ok := c.statusCache[site]; ok {
+		return body, nil
+	}
+	body, err := c.getJSON(ctx, site+"/api/status", nil)
+	if err != nil {
+		// 失败不缓存：下一个调用方重新尝试，避免把一次抖动固化成整个周期的失败。
+		return nil, err
+	}
+	if c.statusCache == nil {
+		c.statusCache = map[string][]byte{}
+	}
+	c.statusCache[site] = body
+	return body, nil
+}
+
+// fetchSelfCached 拉取 /api/user/self 的 data，同一实例同一凭据只发一次请求；
+// CheckAuth 成功后会写穿缓存，GetBalance / GetCosts 直接复用同周期的结果。
+func (c *Client) fetchSelfCached(ctx context.Context, site string, session *connector.AuthSession) ([]byte, error) {
+	key := newAPISelfCacheKey(site, session)
+	c.cacheMu.Lock()
+	defer c.cacheMu.Unlock()
+	if body, ok := c.selfCache[key]; ok {
+		return body, nil
+	}
+	body, err := c.getJSON(ctx, site+"/api/user/self", session)
+	if err != nil {
+		return nil, err
+	}
+	c.storeSelfCacheLocked(key, body)
+	return body, nil
+}
+
+// storeSelfCacheLocked 写入 /api/user/self 缓存，调用方必须已持有 cacheMu。
+func (c *Client) storeSelfCacheLocked(key string, body []byte) {
+	if c.selfCache == nil {
+		c.selfCache = map[string][]byte{}
+	}
+	c.selfCache[key] = body
+}
+
+// invalidateSelfCache 在余额被修改（如兑换成功）后清空 /api/user/self 缓存，
+// 让同实例随后的 GetBalance（channel.RedeemCode 会立即回读余额）拿到变更后的额度。
+func (c *Client) invalidateSelfCache() {
+	c.cacheMu.Lock()
+	defer c.cacheMu.Unlock()
+	c.selfCache = nil
 }
 
 // newAPIHasAuth 判断 session 是否带有 NewAPI 通过鉴权所必需的凭据。
@@ -176,8 +299,8 @@ func applyNewAPIAuth(req *resty.Request, session *connector.AuthSession) {
 }
 
 func (c *Client) GetBalance(ctx context.Context, ch *connector.Channel, session *connector.AuthSession) (*connector.BalanceResult, error) {
-	site := strings.TrimRight(ch.SiteURL, "/")
-	statusBody, err := c.getJSON(ctx, site+"/api/status", nil)
+	site := ch.APIURL()
+	statusBody, err := c.fetchStatusCached(ctx, site)
 	if err != nil {
 		return nil, fmt.Errorf("newapi status: %w", err)
 	}
@@ -192,7 +315,7 @@ func (c *Client) GetBalance(ctx context.Context, ch *connector.Channel, session 
 		status.QuotaPerUnit = 500000
 	}
 
-	selfBody, err := c.getJSON(ctx, site+"/api/user/self", session)
+	selfBody, err := c.fetchSelfCached(ctx, site, session)
 	if err != nil {
 		return nil, fmt.Errorf("newapi self: %w", err)
 	}
@@ -211,8 +334,8 @@ func (c *Client) GetBalance(ctx context.Context, ch *connector.Channel, session 
 }
 
 func (c *Client) GetCosts(ctx context.Context, ch *connector.Channel, session *connector.AuthSession) (*connector.CostResult, error) {
-	site := strings.TrimRight(ch.SiteURL, "/")
-	statusBody, err := c.getJSON(ctx, site+"/api/status", nil)
+	site := ch.APIURL()
+	statusBody, err := c.fetchStatusCached(ctx, site)
 	if err != nil {
 		return nil, fmt.Errorf("newapi status: %w", err)
 	}
@@ -241,7 +364,7 @@ func (c *Client) GetCosts(ctx context.Context, ch *connector.Channel, session *c
 		return nil, fmt.Errorf("newapi self stat decode: %w", err)
 	}
 
-	usageBody, err := c.getJSON(ctx, site+"/api/user/self", session)
+	usageBody, err := c.fetchSelfCached(ctx, site, session)
 	if err != nil {
 		return nil, fmt.Errorf("newapi self total: %w", err)
 	}
@@ -262,7 +385,8 @@ func (c *Client) GetCosts(ctx context.Context, ch *connector.Channel, session *c
 }
 
 func (c *Client) GetRates(ctx context.Context, ch *connector.Channel, session *connector.AuthSession) ([]connector.RateResult, error) {
-	body, err := c.getJSON(ctx, strings.TrimRight(ch.SiteURL, "/")+"/api/user/self/groups", session)
+	site := ch.APIURL()
+	body, err := c.getJSON(ctx, site+"/api/user/self/groups", session)
 	if err != nil {
 		return nil, fmt.Errorf("newapi groups: %w", err)
 	}
@@ -287,11 +411,105 @@ func (c *Client) GetRates(ctx context.Context, ch *connector.Channel, session *c
 			Ratio:       ratio,
 		})
 	}
+	c.populateGroupPlatforms(ctx, site, session, out)
 	return out, nil
 }
 
+// populateGroupPlatforms uses NewAPI's user-scoped model endpoint. A billing
+// group can expose several provider families, so the result is intentionally
+// a set instead of one guessed platform. Discovery is best-effort: a model
+// endpoint failure must not turn an otherwise valid rate refresh into a
+// failure.
+func (c *Client) populateGroupPlatforms(ctx context.Context, site string, session *connector.AuthSession, rates []connector.RateResult) {
+	const maxConcurrent = 6
+	discoveryCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+
+	sem := make(chan struct{}, maxConcurrent)
+	var wg sync.WaitGroup
+
+	// 逐组探测失败不影响倍率结果本身，但完全吞掉错误会让平台归类静默降级；
+	// 这里聚合计数，WaitGroup 结束后只打一条汇总告警，避免逐 goroutine 刷屏。
+	var (
+		errMu     sync.Mutex
+		failed    int
+		lastError error
+	)
+	recordErr := func(err error) {
+		errMu.Lock()
+		failed++
+		lastError = err
+		errMu.Unlock()
+	}
+
+	for i := range rates {
+		i := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-discoveryCtx.Done():
+				recordErr(discoveryCtx.Err())
+				return
+			}
+
+			endpoint := site + "/api/user/models?" + url.Values{"group": {rates[i].ModelName}}.Encode()
+			body, err := c.getJSON(discoveryCtx, endpoint, session)
+			if err != nil {
+				recordErr(err)
+				return
+			}
+			var models []string
+			if err := json.Unmarshal(body, &models); err != nil {
+				recordErr(err)
+				return
+			}
+			rates[i].Platforms = inferGroupPlatforms(models)
+		}()
+	}
+	wg.Wait()
+	// wg.Wait 之后再读计数无并发风险；connector 未注入 logger，用进程默认 slog 兜底。
+	if failed > 0 {
+		slog.Warn("newapi 分组平台探测部分失败，平台归类可能不完整",
+			"site", site, "failed", failed, "total", len(rates), "last_err", lastError)
+	}
+}
+
+func inferGroupPlatforms(models []string) []string {
+	seen := make(map[string]struct{})
+	for _, model := range models {
+		name := strings.ToLower(strings.TrimSpace(model))
+		if name == "" {
+			continue
+		}
+		platform := "openai"
+		switch {
+		case strings.Contains(name, "antigravity"):
+			platform = "antigravity"
+		case strings.Contains(name, "claude") || strings.Contains(name, "anthropic") || strings.Contains(name, "kiro"):
+			platform = "anthropic"
+		case strings.Contains(name, "gemini") || strings.Contains(name, "gemma") || strings.HasPrefix(name, "imagen-") || strings.HasPrefix(name, "veo-"):
+			platform = "gemini"
+		case strings.Contains(name, "grok") || strings.Contains(name, "xai"):
+			platform = "grok"
+		}
+		seen[platform] = struct{}{}
+	}
+
+	order := []string{"anthropic", "openai", "gemini", "grok", "antigravity"}
+	out := make([]string, 0, len(seen))
+	for _, platform := range order {
+		if _, ok := seen[platform]; ok {
+			out = append(out, platform)
+		}
+	}
+	return out
+}
+
 func (c *Client) GetAnnouncements(ctx context.Context, ch *connector.Channel, session *connector.AuthSession) ([]connector.AnnouncementResult, error) {
-	site := strings.TrimRight(ch.SiteURL, "/")
+	site := ch.APIURL()
 	var items []connector.AnnouncementResult
 
 	if body, err := c.getJSON(ctx, site+"/api/status", nil); err == nil {
@@ -346,8 +564,8 @@ func (c *Client) GetAnnouncements(ctx context.Context, ch *connector.Channel, se
 }
 
 func (c *Client) RedeemCode(ctx context.Context, ch *connector.Channel, session *connector.AuthSession, code string) (*connector.RedeemResult, error) {
-	site := strings.TrimRight(ch.SiteURL, "/")
-	statusBody, err := c.getJSON(ctx, site+"/api/status", nil)
+	site := ch.APIURL()
+	statusBody, err := c.fetchStatusCached(ctx, site)
 	if err != nil {
 		return nil, fmt.Errorf("newapi status: %w", err)
 	}
@@ -381,6 +599,9 @@ func (c *Client) RedeemCode(ctx context.Context, ch *connector.Channel, session 
 	if !wrapped.Success {
 		return nil, fmt.Errorf("newapi redeem: %s", wrapped.Message)
 	}
+	// 兑换成功即余额已变，失效 /api/user/self 缓存，
+	// channel.RedeemCode 随后会在同一实例上调 GetBalance 回读新余额。
+	c.invalidateSelfCache()
 
 	var quota float64
 	if err := json.Unmarshal(wrapped.Data, &quota); err != nil {
@@ -396,7 +617,7 @@ func (c *Client) RedeemCode(ctx context.Context, ch *connector.Channel, session 
 }
 
 func (c *Client) GetRechargeInfo(ctx context.Context, ch *connector.Channel, session *connector.AuthSession) (*connector.RechargeInfo, error) {
-	body, err := c.getJSON(ctx, strings.TrimRight(ch.SiteURL, "/")+"/api/user/topup/info", session)
+	body, err := c.getJSON(ctx, ch.APIURL()+"/api/user/topup/info", session)
 	if err != nil {
 		return nil, fmt.Errorf("newapi topup info: %w", err)
 	}
@@ -468,7 +689,7 @@ func (c *Client) CreateRecharge(ctx context.Context, ch *connector.Channel, sess
 			"payment_method": req.PaymentMethod,
 		})
 	applyNewAPIAuth(r, session)
-	resp, err := r.Post(strings.TrimRight(ch.SiteURL, "/") + "/api/user/pay")
+	resp, err := r.Post(ch.APIURL() + "/api/user/pay")
 	if err != nil {
 		return nil, fmt.Errorf("newapi create recharge http: %w", err)
 	}
@@ -529,7 +750,7 @@ func (c *Client) GetSubscriptionUsage(ctx context.Context, ch *connector.Channel
 
 func (c *Client) ListAPIKeys(ctx context.Context, ch *connector.Channel, session *connector.AuthSession, query connector.APIKeyQuery) (*connector.APIKeyPage, error) {
 	page, pageSize := normalizeAPIKeyPage(query.Page, query.PageSize)
-	site := strings.TrimRight(ch.SiteURL, "/")
+	site := ch.APIURL()
 	params := url.Values{}
 	params.Set("p", strconv.Itoa(page))
 	params.Set("page_size", strconv.Itoa(pageSize))
@@ -613,7 +834,7 @@ func (c *Client) CreateAPIKey(ctx context.Context, ch *connector.Channel, sessio
 		SetHeader("Content-Type", "application/json").
 		SetBody(body)
 	applyNewAPIAuth(restyReq, session)
-	resp, err := restyReq.Post(strings.TrimRight(ch.SiteURL, "/") + "/api/token/")
+	resp, err := restyReq.Post(ch.APIURL() + "/api/token/")
 	if err != nil {
 		return nil, fmt.Errorf("newapi create api key http: %w", err)
 	}
@@ -667,7 +888,7 @@ func (c *Client) UpdateAPIKey(ctx context.Context, ch *connector.Channel, sessio
 		SetHeader("Content-Type", "application/json").
 		SetBody(body)
 	applyNewAPIAuth(restyReq, session)
-	resp, err := restyReq.Put(strings.TrimRight(ch.SiteURL, "/") + "/api/token/")
+	resp, err := restyReq.Put(ch.APIURL() + "/api/token/")
 	if err != nil {
 		return nil, fmt.Errorf("newapi update api key http: %w", err)
 	}
@@ -701,7 +922,7 @@ func (c *Client) DeleteAPIKey(ctx context.Context, ch *connector.Channel, sessio
 	}
 	delReq := c.http.R().SetContext(ctx)
 	applyNewAPIAuth(delReq, session)
-	resp, err := delReq.Delete(strings.TrimRight(ch.SiteURL, "/") + "/api/token/" + strconv.FormatInt(id, 10))
+	resp, err := delReq.Delete(ch.APIURL() + "/api/token/" + strconv.FormatInt(id, 10))
 	if err != nil {
 		return fmt.Errorf("newapi delete api key http: %w", err)
 	}
@@ -717,7 +938,7 @@ func (c *Client) RevealAPIKey(ctx context.Context, ch *connector.Channel, sessio
 	}
 	revealReq := c.http.R().SetContext(ctx)
 	applyNewAPIAuth(revealReq, session)
-	resp, err := revealReq.Post(strings.TrimRight(ch.SiteURL, "/") + "/api/token/" + strconv.FormatInt(id, 10) + "/key")
+	resp, err := revealReq.Post(ch.APIURL() + "/api/token/" + strconv.FormatInt(id, 10) + "/key")
 	if err != nil {
 		return "", fmt.Errorf("newapi reveal api key http: %w", err)
 	}
@@ -1047,7 +1268,7 @@ func dedupeAnnouncements(items []connector.AnnouncementResult) []connector.Annou
 }
 
 func (c *Client) newAPIGroupMap(ctx context.Context, ch *connector.Channel, session *connector.AuthSession) (map[string]connector.APIKeyGroup, error) {
-	body, err := c.getJSON(ctx, strings.TrimRight(ch.SiteURL, "/")+"/api/user/self/groups", session)
+	body, err := c.getJSON(ctx, ch.APIURL()+"/api/user/self/groups", session)
 	if err != nil {
 		return nil, fmt.Errorf("newapi api key groups: %w", err)
 	}

@@ -3,6 +3,7 @@ package storage
 import (
 	"errors"
 	"strings"
+	"time"
 
 	"gorm.io/gorm"
 )
@@ -25,12 +26,14 @@ func (r *Channels) Delete(id uint) error {
 		}
 		for _, model := range []any{
 			&RateSnapshot{},
+			&UpstreamMonitorRateLink{},
 			&RateChangeLog{},
 			&BalanceSnapshot{},
 			&CostSnapshot{},
 			&MonitorLog{},
 			&NotificationCooldown{},
 			&UpstreamAnnouncement{},
+			&FinanceEntry{},
 		} {
 			if err := tx.Where("channel_id = ?", id).Delete(model).Error; err != nil {
 				return err
@@ -59,6 +62,18 @@ func (r *Channels) FindByID(id uint) (*Channel, error) {
 func (r *Channels) List() ([]Channel, error) {
 	var list []Channel
 	if err := r.db.Order("sort_order DESC").Order("id ASC").Find(&list).Error; err != nil {
+		return nil, err
+	}
+	return list, nil
+}
+
+// ListByIDs 批量读取指定渠道，供同步分组列表等聚合接口避免逐账号 FindByID 的 N+1 查询。
+func (r *Channels) ListByIDs(ids []uint) ([]Channel, error) {
+	if len(ids) == 0 {
+		return []Channel{}, nil
+	}
+	var list []Channel
+	if err := r.db.Where("id IN ?", ids).Order("id ASC").Find(&list).Error; err != nil {
 		return nil, err
 	}
 	return list, nil
@@ -107,4 +122,12 @@ func (r *Channels) UpdateCosts(id uint, todayCost float64, totalCost float64) er
 }
 func (r *Channels) SetLastError(id uint, msg string) error {
 	return r.db.Model(&Channel{}).Where("id = ?", id).Update("last_error", msg).Error
+}
+
+// SetSubscriptionUsage 写入订阅用量缓存（JSON）与采集时间。
+func (r *Channels) SetSubscriptionUsage(id uint, payload string, at time.Time) error {
+	return r.db.Model(&Channel{}).Where("id = ?", id).Updates(map[string]any{
+		"last_subscription_usage":    payload,
+		"last_subscription_usage_at": at,
+	}).Error
 }

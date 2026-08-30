@@ -2,6 +2,7 @@ package storage
 
 import (
 	"path/filepath"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -33,6 +34,44 @@ func openTestDB(t *testing.T) *gorm.DB {
 	t.Cleanup(func() { _ = sqlDB.Close() })
 
 	return db
+}
+
+func TestRateSnapshotPlatformsPersistAcrossUpsert(t *testing.T) {
+	db := openTestDB(t)
+	rates := NewRates(db)
+	now := time.Now()
+
+	if _, err := rates.Upsert(&RateSnapshot{
+		ChannelID:  1,
+		ModelName:  "mixed",
+		Platforms:  []string{"openai", "anthropic"},
+		Ratio:      1,
+		LastSeenAt: now,
+	}, nil); err != nil {
+		t.Fatalf("insert rate snapshot: %v", err)
+	}
+	// 与真实调用方一致：先加载现有快照，再作为 prev 传入更新。
+	loaded, err := rates.ListByChannel(1)
+	if err != nil || len(loaded) != 1 {
+		t.Fatalf("load existing snapshot: %v (%d)", err, len(loaded))
+	}
+	if _, err := rates.Upsert(&RateSnapshot{
+		ChannelID:  1,
+		ModelName:  "mixed",
+		Platforms:  []string{"gemini", "grok"},
+		Ratio:      1,
+		LastSeenAt: now.Add(time.Minute),
+	}, &loaded[0]); err != nil {
+		t.Fatalf("update rate snapshot: %v", err)
+	}
+
+	got, err := rates.ListByChannel(1)
+	if err != nil {
+		t.Fatalf("list rate snapshots: %v", err)
+	}
+	if len(got) != 1 || !reflect.DeepEqual(got[0].Platforms, []string{"gemini", "grok"}) {
+		t.Fatalf("snapshots = %#v", got)
+	}
 }
 
 func TestAggregateBalanceTrend(t *testing.T) {
@@ -131,16 +170,17 @@ func TestUpstreamSyncAccountUpdateKeepsCreatedAt(t *testing.T) {
 	}
 
 	account := UpstreamSyncAccount{
-		ID:               created[0].ID,
-		SourceChannelID:  3,
-		SourceGroupID:    &sourceGroupID,
-		Concurrency:      20,
-		Weight:           2,
-		RateConvertMode:  "raw",
-		RateConvertValue: 1,
-		Enabled:          true,
-		TestEnabled:      true,
-		TestModel:        "gpt-b",
+		ID:                 created[0].ID,
+		SourceChannelID:    3,
+		SourceGroupID:      &sourceGroupID,
+		Concurrency:        20,
+		Weight:             2,
+		RateConvertMode:    "raw",
+		RateConvertValue:   1,
+		Enabled:            true,
+		TestEnabled:        true,
+		TestModel:          "gpt-b",
+		ModelWhitelistJSON: `["gpt-a","gpt-b"]`,
 	}
 	if err := accounts.SaveForGroup(2, []UpstreamSyncAccount{account}); err != nil {
 		t.Fatalf("update sync account: %v", err)
@@ -157,6 +197,9 @@ func TestUpstreamSyncAccountUpdateKeepsCreatedAt(t *testing.T) {
 	}
 	if updated[0].TestModel != "gpt-b" {
 		t.Fatalf("test_model = %q, want gpt-b", updated[0].TestModel)
+	}
+	if updated[0].ModelWhitelistJSON != `["gpt-a","gpt-b"]` {
+		t.Fatalf("model_whitelist_json = %q", updated[0].ModelWhitelistJSON)
 	}
 }
 
@@ -1193,7 +1236,6 @@ func TestNoteSuccessForPauseErrorClearsAfterStreak(t *testing.T) {
 		t.Fatalf("streak should stay 0, got %d", got.RecoverSuccessStreak)
 	}
 }
-
 
 func TestGatewayUsageListModels(t *testing.T) {
 	db := openTestDB(t)

@@ -48,6 +48,7 @@ func TestHandleModels_AggregatesProviderRoute(t *testing.T) {
 		Status:            storage.GatewayGroupStatusActive,
 		ModelsMode:        storage.GatewayModelsModeAuto,
 		RateSortDirection: "asc",
+		ModelMappingJSON:  `{"provider-kimi":"kimi-k2.5"}`,
 	}
 	if err := groupsRepo.Create(g); err != nil {
 		t.Fatalf("create group: %v", err)
@@ -77,6 +78,7 @@ func TestHandleModels_AggregatesProviderRoute(t *testing.T) {
 		Enabled:           true,
 		RateConvertMode:   "custom",
 		RateConvertValue:  1,
+		ModelMappingJSON:  `{"client-kimi":"provider-kimi"}`,
 	}}); err != nil {
 		t.Fatalf("save routes: %v", err)
 	}
@@ -128,7 +130,7 @@ func TestHandleModels_AggregatesProviderRoute(t *testing.T) {
 	for _, m := range payload.Data {
 		got[m.ID] = true
 	}
-	if !got["deepseek-v4-flash"] || !got["kimi-k2.5"] {
+	if !got["deepseek-v4-flash"] || !got["client-kimi"] || got["kimi-k2.5"] {
 		t.Fatalf("models=%v", payload.Data)
 	}
 }

@@ -11,8 +11,13 @@ package connector
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"math"
+	"net"
+	"net/http"
+	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -28,19 +33,39 @@ const (
 
 // Channel 已解密的渠道连接信息，由 channel 层负责构造。
 type Channel struct {
-	ID                     uint
-	Name                   string
-	Type                   ChannelType
-	SiteURL                string
-	Username               string
-	Password               string
-	LoginExtraParams       map[string]any
-	TurnstileEnabled       bool
-	ProxyURL               string
+	ID               uint
+	Name             string
+	Type             ChannelType
+	SiteURL          string
+	APIBaseURL       string
+	Username         string
+	Password         string
+	LoginExtraParams map[string]any
+	TurnstileEnabled bool
+	ProxyURL         string
+	// TLSInsecureSkipVerify 跳过上游 HTTPS 证书校验（按渠道）。
+	TLSInsecureSkipVerify  bool
 	RechargeMultiplier     *float64
 	RechargeMultiplierMode string
 	// TurnstileToken 由调用方在 Login 前预先求解打码后填入；为空则直接发起登录。
 	TurnstileToken string
+}
+
+// TencentCaptchaSettingsGetter 是启用腾讯验证码的上游可选实现。
+type TencentCaptchaSettingsGetter interface {
+	GetTencentCaptchaAppID(ctx context.Context, ch *Channel) (string, error)
+}
+
+// APIURL 返回渠道 API 请求使用的基础地址。独立 API 端点为空时回退到站点地址，
+// 让普通站点无需额外配置，同时保留 SiteURL 供前台页面和验证码流程使用。
+func (c *Channel) APIURL() string {
+	if c == nil {
+		return ""
+	}
+	if base := strings.TrimRight(strings.TrimSpace(c.APIBaseURL), "/"); base != "" {
+		return base
+	}
+	return strings.TrimRight(strings.TrimSpace(c.SiteURL), "/")
 }
 
 const (
@@ -100,8 +125,40 @@ type RateResult struct {
 	GroupID         *int64
 	ModelName       string
 	Description     string
+	Platforms       []string
 	Ratio           float64
 	CompletionRatio float64
+}
+
+// platformNameSignals 分组名中的明确平台信号。分组名是站长手写的语义标注，
+// 比接口协议 / 模型清单更接近"这个分组实际卖的是什么"。
+// 只认品牌词，不收 vertex / cc 这类既可能指平台也可能指客户端的模糊词。
+var platformNameSignals = []struct {
+	platform string
+	pattern  *regexp.Regexp
+}{
+	{"antigravity", regexp.MustCompile(`(?i)antigravity|反重力`)},
+	{"anthropic", regexp.MustCompile(`(?i)claude|anthropic|kiro`)},
+	{"gemini", regexp.MustCompile(`(?i)gemini`)},
+	{"grok", regexp.MustCompile(`(?i)grok|x\.ai|\bxai\b`)},
+	{"openai", regexp.MustCompile(`(?i)chatgpt|openai|codex|\bgpt\b`)},
+}
+
+// RefinePlatforms 用分组名里的明确平台信号修正接口层推断的平台归类。
+// 不少 Grok / Claude 分组通过 OpenAI 兼容接口暴露，仅按接口或模型清单推断会归错平台，
+// 因此名字点名了平台（可多个）就以名字为准；名字没有信号则保留传入的判定。
+// 刻意不看 Description：描述常顺带提到其他平台（如"Gemini 都在这里"），当信号误报率太高。
+func RefinePlatforms(groupName string, platforms []string) []string {
+	named := make([]string, 0, 2)
+	for _, sig := range platformNameSignals {
+		if sig.pattern.MatchString(groupName) {
+			named = append(named, sig.platform)
+		}
+	}
+	if len(named) == 0 {
+		return platforms
+	}
+	return named
 }
 
 // AnnouncementResult 一条从上游同步到的公告。
@@ -220,6 +277,45 @@ type SubscriptionUsage struct {
 
 type SubscriptionUsageInfo struct {
 	Items []SubscriptionUsage `json:"items"`
+}
+
+// UpstreamMonitorTimelinePoint 是上游自身已经采集完成的一次监控结果。
+// 这里只读取状态页数据，不会向模型接口发起探活请求。
+type UpstreamMonitorTimelinePoint struct {
+	Status        string    `json:"status"`
+	LatencyMs     *int      `json:"latency_ms"`
+	PingLatencyMs *int      `json:"ping_latency_ms"`
+	CheckedAt     time.Time `json:"checked_at"`
+}
+
+type UpstreamMonitorExtraModel struct {
+	Model     string `json:"model"`
+	Status    string `json:"status"`
+	LatencyMs *int   `json:"latency_ms"`
+}
+
+type UpstreamMonitor struct {
+	ID                   int64                          `json:"id"`
+	Name                 string                         `json:"name"`
+	Provider             string                         `json:"provider"`
+	GroupName            string                         `json:"group_name"`
+	PrimaryModel         string                         `json:"primary_model"`
+	PrimaryStatus        string                         `json:"primary_status"`
+	PrimaryLatencyMs     *int                           `json:"primary_latency_ms"`
+	PrimaryPingLatencyMs *int                           `json:"primary_ping_latency_ms"`
+	Availability7d       float64                        `json:"availability_7d"`
+	ExtraModels          []UpstreamMonitorExtraModel    `json:"extra_models"`
+	Timeline             []UpstreamMonitorTimelinePoint `json:"timeline"`
+}
+
+type UpstreamMonitorInfo struct {
+	Items []UpstreamMonitor `json:"items"`
+}
+
+// UpstreamMonitorReader 是连接器的可选能力。实现方只能读取上游已经生成的
+// 监控结果，不能自行向模型端点发请求做主动探活。
+type UpstreamMonitorReader interface {
+	GetUpstreamMonitors(ctx context.Context, channel *Channel, session *AuthSession) (*UpstreamMonitorInfo, error)
 }
 
 type APIKeyQuery struct {
@@ -354,6 +450,17 @@ type Connector interface {
 	RevealAPIKey(ctx context.Context, channel *Channel, session *AuthSession, id int64) (string, error)
 }
 
+// APIKeyScope 已绑定渠道与会话的 API Key 操作作用域，由 channel 层实现。
+// 打开作用域时只做一次渠道解析与会话确保（CheckAuth），作用域内的多次操作
+// 复用同一个连接器实例与会话，避免每个操作重复建客户端 + 重复鉴权往返。
+type APIKeyScope interface {
+	ListAPIKeys(ctx context.Context, query APIKeyQuery) (*APIKeyPage, error)
+	ListAPIKeyGroups(ctx context.Context) ([]APIKeyGroup, error)
+	CreateAPIKey(ctx context.Context, req APIKeyCreateRequest) (*APIKey, error)
+	UpdateAPIKey(ctx context.Context, id int64, req APIKeyUpdateRequest) (*APIKey, error)
+	RevealAPIKey(ctx context.Context, id int64) (string, error)
+}
+
 // SessionRefresher 是支持 refresh_token 续期的 connector 可选能力。
 type SessionRefresher interface {
 	RefreshSession(ctx context.Context, channel *Channel, session *AuthSession) (*AuthSession, error)
@@ -363,6 +470,11 @@ type ProxySetter interface {
 	SetProxy(proxyURL string)
 }
 
+// TLSConfigSetter 可选：按渠道关闭证书校验（自签 / IP HTTPS）。
+type TLSConfigSetter interface {
+	SetTLSInsecureSkipVerify(skip bool)
+}
+
 type HTTPConfig struct {
 	Timeout   time.Duration
 	UserAgent string
@@ -370,6 +482,32 @@ type HTTPConfig struct {
 
 type HTTPConfigSetter interface {
 	SetHTTPConfig(cfg HTTPConfig)
+}
+
+// BrowserSessionSetter 可选：注入浏览器清障后的 Cookie / UA（cf_clearance 等），
+// 让后续 resty 请求能过 Cloudflare「Just a moment」边缘页。
+type BrowserSessionSetter interface {
+	SetBrowserSession(userAgent, cookieHeader string)
+}
+
+type BrowserHTTPRequest struct {
+	Method  string
+	URL     string
+	Headers map[string]string
+	Body    any
+}
+
+type BrowserHTTPResponse struct {
+	StatusCode int
+	Body       []byte
+}
+
+type BrowserRequestFunc func(context.Context, BrowserHTTPRequest) (*BrowserHTTPResponse, error)
+
+// BrowserRequestSetter provides a real-browser fallback for requests blocked
+// by Cloudflare. Connectors invoke it only after identifying a challenge page.
+type BrowserRequestSetter interface {
+	SetBrowserRequestFallback(BrowserRequestFunc)
 }
 
 // Factory 构造一个全新的 Connector 实例。
@@ -396,4 +534,109 @@ func For(t ChannelType) (Connector, error) {
 		return nil, fmt.Errorf("connector %q is not registered (did you forget the blank import?)", t)
 	}
 	return f(), nil
+}
+
+// ---- 共享 HTTP Transport 池 ----
+//
+// resty.New() 每次都会新建独立的 *http.Transport，连接池随客户端一起被丢弃，
+// 跨调用完全无法复用 TCP/TLS 连接。这里提供按 (代理, 跳过证书校验) 组合共享的
+// Transport 池：代理与 InsecureSkipVerify 都是 Transport 级配置（resty 的
+// SetProxy 会原地修改 Transport 的 Proxy 字段），不同组合必须用不同实例，
+// 相同组合复用同一实例即可安全共享连接池。池内实例创建后视为只读，任何
+// 调用方都不得再修改。键的数量由实际配置过的代理组合决定，天然有界。
+//
+// 注意：newapi / sub2api 连接器的 resty 客户端在各自子包内自建 Transport，
+// 接入本池需要其构造与 SetProxy / SetTLSInsecureSkipVerify 改为按组合取
+// SharedProxyTransport（子包改动不在本次范围内）。当前包内消费方：syncer
+// 的网关模型探测客户端。
+type sharedTransportKey struct {
+	proxyURL              string
+	insecure              bool
+	responseHeaderTimeout time.Duration
+}
+
+const defaultResponseHeaderTimeout = 15 * time.Second
+
+var (
+	sharedTransportMu sync.Mutex
+	sharedTransports  = map[sharedTransportKey]*http.Transport{}
+)
+
+// SharedTransport 返回无渠道级代理场景下的共享 Transport（代理跟随环境变量，
+// 与 http.DefaultTransport 行为一致）。空代理组合必定构造成功，因此不返回错误。
+func SharedTransport(insecureSkipVerify bool) *http.Transport {
+	transport, _ := SharedProxyTransport("", insecureSkipVerify)
+	return transport
+}
+
+// SharedProxyTransport 按 (proxyURL, insecureSkipVerify) 组合取共享 Transport；
+// 相同组合返回同一实例以复用底层连接池。返回值必须视为只读。
+func SharedProxyTransport(proxyURL string, insecureSkipVerify bool) (*http.Transport, error) {
+	return SharedProxyTransportWithResponseHeaderTimeout(proxyURL, insecureSkipVerify, defaultResponseHeaderTimeout)
+}
+
+// SharedProxyTransportWithResponseHeaderTimeout includes the response-header
+// timeout in the pool key so callers can honor runtime HTTP configuration
+// without mutating a Transport shared by other clients.
+func SharedProxyTransportWithResponseHeaderTimeout(proxyURL string, insecureSkipVerify bool, responseHeaderTimeout time.Duration) (*http.Transport, error) {
+	if responseHeaderTimeout <= 0 {
+		responseHeaderTimeout = defaultResponseHeaderTimeout
+	}
+	key := sharedTransportKey{
+		proxyURL: strings.TrimSpace(proxyURL), insecure: insecureSkipVerify,
+		responseHeaderTimeout: responseHeaderTimeout,
+	}
+	sharedTransportMu.Lock()
+	defer sharedTransportMu.Unlock()
+	if transport, ok := sharedTransports[key]; ok {
+		return transport, nil
+	}
+	transport, err := newSharedTransport(key.proxyURL, key.insecure, key.responseHeaderTimeout)
+	if err != nil {
+		return nil, err
+	}
+	sharedTransports[key] = transport
+	return transport, nil
+}
+
+// newSharedTransport 生成池内新条目。上游操作通常反复请求同一站点，
+// MaxIdleConnsPerHost 适度调大（默认值 2 太小）；其余超时对齐常规默认值。
+//
+// 两个超时设置是配套的、缺一不可：
+//   - ResponseHeaderTimeout 必须显式设置：上游（或中间 NAT/LB）可能在客户端无感知的
+//     情况下静默丢弃已建立的连接（不发 FIN/RST）。此时请求会一直等到客户端超时才失败。
+//   - 必须禁 HTTP/2（ForceAttemptHTTP2=false）：ResponseHeaderTimeout 对 http/1.1
+//     会关闭并驱逐池中连接，下次请求重新拨号即可自愈；对 http2 只取消当前流，
+//     连接仍留在池里——只要下一次请求在 IdleConnTimeout 之前到来（实测监控 60s 周期
+//     下连接只空闲 ~30~45s，永远轮不到空闲驱逐，也攒不够 TCP keepalive 探测失败），
+//     就会反复复用这条僵尸连接，形成 100% 失败且永不恢复的假死（实测同一 socket
+//     端口连续 4 次 15s 超时都不换）。本应用请求是低频顺序调用，无需 h2 多路复用。
+func newSharedTransport(proxyURL string, insecure bool, responseHeaderTimeout time.Duration) (*http.Transport, error) {
+	transport := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		// http/1.1：ResponseHeaderTimeout 会真正关闭并驱逐连接（http2 不会），
+		// 保证上游静默断连后下一轮请求自动重新拨号，见上方注释。
+		ForceAttemptHTTP2:     false,
+		MaxIdleConns:          100,
+		MaxIdleConnsPerHost:   8,
+		IdleConnTimeout:       90 * time.Second,
+		ResponseHeaderTimeout: responseHeaderTimeout,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+	if proxyURL != "" {
+		parsed, err := url.Parse(proxyURL)
+		if err != nil {
+			return nil, fmt.Errorf("shared transport proxy url: %w", err)
+		}
+		transport.Proxy = http.ProxyURL(parsed)
+	}
+	if insecure {
+		transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec // 按渠道显式配置的自签/IP HTTPS 场景
+	}
+	return transport, nil
 }

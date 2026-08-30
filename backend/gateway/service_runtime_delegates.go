@@ -97,6 +97,31 @@ func (s *Service) HandleUsage(c *gin.Context) {
 	s.runtime().HandleUsage(c)
 }
 
+// HandlePublicStatus 返回管理员白名单内的匿名模型状态。
+func (s *Service) HandlePublicStatus(c *gin.Context) {
+	s.runtime().HandlePublicStatus(c)
+}
+
+// HandlePortalSession 用 API Key 创建短期只读门户会话。
+func (s *Service) HandlePortalSession(c *gin.Context) {
+	s.runtime().HandlePortalSession(c)
+}
+
+// HandlePortalSessionLogout 清除当前浏览器的只读门户会话。
+func (s *Service) HandlePortalSessionLogout(c *gin.Context) {
+	s.runtime().HandlePortalSessionLogout(c)
+}
+
+// HandlePortalAccount 返回当前 API Key 的脱敏用量和积分折算。
+func (s *Service) HandlePortalAccount(c *gin.Context) {
+	s.runtime().HandlePortalAccount(c)
+}
+
+// HandlePortalModels 返回当前 API Key 可见的安全模型目录。
+func (s *Service) HandlePortalModels(c *gin.Context) {
+	s.runtime().HandlePortalModels(c)
+}
+
 // HandleResponsesWebSocket 处理 Responses WebSocket（能力探测/占位）。
 func (s *Service) HandleResponsesWebSocket(c *gin.Context) {
 	s.runtime().HandleResponsesWebSocket(c)

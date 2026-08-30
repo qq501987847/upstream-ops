@@ -138,6 +138,9 @@ func (m *Manager) ApplyFromFile() (*ApplyResult, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := cfg.ValidatePublicPortal(); err != nil {
+		return nil, err
+	}
 
 	authSvc, err := buildAuth(cfg.Auth, secret)
 	if err != nil {

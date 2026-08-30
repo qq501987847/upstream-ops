@@ -353,6 +353,7 @@ type UsageColId =
   | "type"
   | "billing"
   | "token"
+  | "cache"
   | "cost"
   | "latency"
   | "time"
@@ -376,6 +377,7 @@ const USAGE_COLUMNS: {
   { id: "type", label: "类型", defaultVisible: true },
   { id: "billing", label: "计费模式", defaultVisible: true },
   { id: "token", label: "Token", defaultVisible: true },
+  { id: "cache", label: "缓存", defaultVisible: true },
   { id: "cost", label: "费用", defaultVisible: true },
   { id: "latency", label: "延迟", defaultVisible: true },
   { id: "userAgent", label: "User-Agent", defaultVisible: false },
@@ -1012,6 +1014,41 @@ function totalTokens(u: GatewayUsageLog) {
   )
 }
 
+/**
+ * 使用记录里的输入 bucket 已在后端互斥拆分：新鲜输入 / 缓存读取 / 缓存创建。
+ * 缓存率只计已命中的读取，不把「本次创建缓存」误算为命中。
+ */
+function cacheHitRate(u: GatewayUsageLog): number | null {
+  const fresh = Math.max(0, u.input_tokens || 0)
+  const read = Math.max(0, u.cache_read_tokens || 0)
+  const created = Math.max(0, u.cache_creation_tokens || 0)
+  const totalInput = fresh + read + created
+  if (totalInput <= 0) return null
+  return (read / totalInput) * 100
+}
+
+function formatCacheRate(rate: number | null): string {
+  if (rate == null || !Number.isFinite(rate)) return "—"
+  return `${rate.toFixed(1)}%`
+}
+
+function formatTokenRate(tokensPerSecond: number | null): string {
+  if (tokensPerSecond == null || !Number.isFinite(tokensPerSecond) || tokensPerSecond < 0) {
+    return "—"
+  }
+  if (tokensPerSecond < 100) return tokensPerSecond.toFixed(1)
+  return formatTokens(tokensPerSecond)
+}
+
+// 对流式请求，首字后到完成才是模型持续输出的可观察区间。非流式响应无法
+// 从网关侧分开模型生成与服务端缓冲，故明确不展示，避免造成虚高吞吐。
+function outputThroughput(u: GatewayUsageLog): number | null {
+  if (!u.stream || (u.output_tokens || 0) <= 0 || u.first_token_ms == null) return null
+  const generationMS = (u.duration_ms || 0) - u.first_token_ms
+  if (generationMS <= 0) return null
+  return ((u.output_tokens || 0) * 1000) / generationMS
+}
+
 function TokenCell({ u }: { u: GatewayUsageLog }) {
   const reasoning = u.reasoning_tokens ?? 0
   return (
@@ -1095,6 +1132,35 @@ function TokenCell({ u }: { u: GatewayUsageLog }) {
           </div>
         </TooltipContent>
       </Tooltip>
+    </div>
+  )
+}
+
+function CacheCell({ u }: { u: GatewayUsageLog }) {
+  const rate = cacheHitRate(u)
+  const read = Math.max(0, u.cache_read_tokens || 0)
+  const created = Math.max(0, u.cache_creation_tokens || 0)
+  return (
+    <div
+      className="grid grid-cols-[max-content_max-content] items-baseline gap-x-2 gap-y-0.5 text-xs tabular-nums"
+      title="缓存率 = 缓存读取 ÷（新鲜输入 + 缓存读取 + 缓存创建）；缓存创建不算命中"
+    >
+      <span className="text-muted-foreground">缓存率</span>
+      <span className="font-medium text-emerald-600 dark:text-emerald-400">
+        {formatCacheRate(rate)}
+      </span>
+      <span className="text-muted-foreground">读取</span>
+      <span className="font-medium text-sky-600 dark:text-sky-400">
+        {read > 0 ? formatTokens(read) : "—"}
+      </span>
+      {created > 0 && (
+        <>
+          <span className="text-muted-foreground">创建</span>
+          <span className="font-medium text-amber-600 dark:text-amber-400">
+            {formatTokens(created)}
+          </span>
+        </>
+      )}
     </div>
   )
 }
@@ -1206,6 +1272,18 @@ function LatencyCell({ u }: { u: GatewayUsageLog }) {
         <span className={cn("font-medium tabular-nums", LATENCY_TEXT[dSev])}>
           {formatDurationMS(u.duration_ms)}
         </span>
+        <span className="text-muted-foreground">吞吐</span>
+        <span
+          className="font-medium tabular-nums text-slate-700 dark:text-slate-300"
+          title={
+            u.stream
+              ? "输出 token ÷（总耗时 − 首字时间），仅流式请求可准确计算"
+              : "非流式请求无法从网关侧分开生成与服务端缓冲，不展示吞吐"
+          }
+        >
+          {formatTokenRate(outputThroughput(u))}
+          {outputThroughput(u) != null ? " tok/s" : ""}
+        </span>
       </div>
     </div>
   )
@@ -1262,7 +1340,8 @@ export function GatewayUsageTable({
   }, [])
 
   // request_id → 本页内全部尝试（按 attempt / id 排序）
-  const chainByReq = (() => {
+  // memo 化：切换列显示 / 展开行只改本地状态，不重跑最多 200 条的分组排序
+  const chainByReq = useMemo(() => {
     const m = new Map<string, GatewayUsageLog[]>()
     for (const u of items) {
       const rid = (u.request_id || "").trim()
@@ -1276,26 +1355,29 @@ export function GatewayUsageTable({
       m.set(k, list)
     }
     return m
-  })()
+  }, [items])
 
   // 主行列表：保持接口返回顺序，但同 request_id 只出一行（最终结果）
   // 避免「折叠时只显示成功、展开又插一堆完整行」把表格打乱
-  const mainRows: GatewayUsageLog[] = []
-  const seenReq = new Set<string>()
-  for (const u of items) {
-    const rid = (u.request_id || "").trim()
-    if (rid && chainByReq.has(rid)) {
-      if (seenReq.has(rid)) continue
-      seenReq.add(rid)
-      const chain = chainByReq.get(rid)!
-      // 主行 = 最终成功，否则最后一次尝试
-      const final =
-        [...chain].reverse().find((r) => r.success) || chain[chain.length - 1]
-      mainRows.push(final)
-    } else {
-      mainRows.push(u)
+  const mainRows = useMemo(() => {
+    const rows: GatewayUsageLog[] = []
+    const seenReq = new Set<string>()
+    for (const u of items) {
+      const rid = (u.request_id || "").trim()
+      if (rid && chainByReq.has(rid)) {
+        if (seenReq.has(rid)) continue
+        seenReq.add(rid)
+        const chain = chainByReq.get(rid)!
+        // 主行 = 最终成功，否则最后一次尝试
+        const final =
+          [...chain].reverse().find((r) => r.success) || chain[chain.length - 1]
+        rows.push(final)
+      } else {
+        rows.push(u)
+      }
     }
-  }
+    return rows
+  }, [items, chainByReq])
 
   return (
     <TooltipProvider delayDuration={200}>
@@ -1383,6 +1465,9 @@ export function GatewayUsageTable({
                 )}
                 {show("token") && (
                   <TableHead className="whitespace-nowrap">Token</TableHead>
+                )}
+                {show("cache") && (
+                  <TableHead className="whitespace-nowrap">缓存</TableHead>
                 )}
                 {show("cost") && (
                   <TableHead className="whitespace-nowrap">费用</TableHead>
@@ -1686,6 +1771,12 @@ export function GatewayUsageTable({
                       {show("token") && (
                         <TableCell>
                           <TokenCell u={u} />
+                        </TableCell>
+                      )}
+
+                      {show("cache") && (
+                        <TableCell>
+                          <CacheCell u={u} />
                         </TableCell>
                       )}
 

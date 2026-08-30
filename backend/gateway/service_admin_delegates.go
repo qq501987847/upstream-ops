@@ -151,6 +151,11 @@ func (s *Service) SyncGroupModels(ctx context.Context, groupID uint, in SyncGrou
 	return s.admin().SyncGroupModels(ctx, groupID, in)
 }
 
+// DiscoverRouteModels 读取单条路由的实际上游模型清单。
+func (s *Service) DiscoverRouteModels(ctx context.Context, routeID uint) (*RouteModelDiscoveryResult, error) {
+	return s.admin().DiscoverRouteModels(ctx, routeID)
+}
+
 // TestGroupModel 向路由发最小请求探测模型是否可用。
 func (s *Service) TestGroupModel(ctx context.Context, groupID uint, in TestModelInput) ([]ModelTestResult, error) {
 	return s.admin().TestGroupModel(ctx, groupID, in)

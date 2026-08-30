@@ -1,5 +1,6 @@
+import { useState } from "react"
 import { toast } from "sonner"
-import { Copy, Plus, RefreshCw } from "lucide-react"
+import { Copy, Loader2, Plus, RefreshCw } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
@@ -25,10 +26,13 @@ import type { GatewayKey } from "@/lib/api-types"
 
 type KeysPanelProps = {
   keys: GatewayKey[]
+  /** key id → 已缓存明文（按需 reveal 后填充） */
   keySecrets: Record<number, string>
   busy: boolean
   refreshing?: boolean
   onRefresh: () => void
+  /** 按需拉取明文；失败返回 null（错误提示由父组件负责） */
+  onRevealSecret: (keyID: number) => Promise<string | null>
   onCreate: () => void
   onEdit: (k: GatewayKey) => void
   onToggle: (k: GatewayKey) => void
@@ -41,11 +45,39 @@ export function KeysPanel({
   busy,
   refreshing = false,
   onRefresh,
+  onRevealSecret,
   onCreate,
   onEdit,
   onToggle,
   onDelete,
 }: KeysPanelProps) {
+  /** 正在 reveal 明文的 key id（首次复制时的短暂 loading） */
+  const [revealingIDs, setRevealingIDs] = useState<Record<number, boolean>>({})
+
+  async function copySecret(k: GatewayKey) {
+    // 已缓存明文直接复制；否则先按需 reveal（结果缓存在父组件，重复复制不再请求）
+    let secret = keySecrets[k.id] ?? ""
+    if (!secret) {
+      setRevealingIDs((prev) => ({ ...prev, [k.id]: true }))
+      try {
+        secret = (await onRevealSecret(k.id)) ?? ""
+      } finally {
+        setRevealingIDs((prev) => {
+          const next = { ...prev }
+          delete next[k.id]
+          return next
+        })
+      }
+    }
+    if (!secret) return
+    try {
+      await copyText(secret)
+      toast.success("已复制密钥")
+    } catch {
+      toast.error("复制失败")
+    }
+  }
+
   return (
     <TooltipProvider delayDuration={200}>
       <div className="space-y-4">
@@ -83,6 +115,7 @@ export function KeysPanel({
                   <TableHead>密钥</TableHead>
                   <TableHead>状态</TableHead>
                   <TableHead>配额</TableHead>
+                  <TableHead>并发</TableHead>
                   <TableHead>最近使用</TableHead>
                   <TableHead className="text-right">操作</TableHead>
                 </TableRow>
@@ -90,6 +123,7 @@ export function KeysPanel({
               <TableBody>
                 {keys.map((k) => {
                   const secret = keySecrets[k.id] ?? ""
+                  const revealing = !!revealingIDs[k.id]
                   return (
                     <TableRow key={k.id}>
                       <TableCell className="font-medium">{k.name}</TableCell>
@@ -99,22 +133,21 @@ export function KeysPanel({
                             className="h-8 font-mono text-xs"
                             readOnly
                             value={secret || k.key_prefix || ""}
-                            placeholder="加载中…"
+                            placeholder="点击复制获取明文"
                           />
                           <Button
                             size="icon"
                             variant="outline"
                             className="size-8 shrink-0"
-                            disabled={!secret}
+                            disabled={revealing}
                             title="复制密钥"
-                            onClick={() => {
-                              if (!secret) return
-                              void copyText(secret)
-                                .then(() => toast.success("已复制密钥"))
-                                .catch(() => toast.error("复制失败"))
-                            }}
+                            onClick={() => void copySecret(k)}
                           >
-                            <Copy className="size-3.5" />
+                            {revealing ? (
+                              <Loader2 className="size-3.5 animate-spin" />
+                            ) : (
+                              <Copy className="size-3.5" />
+                            )}
                           </Button>
                         </div>
                       </TableCell>
@@ -128,6 +161,9 @@ export function KeysPanel({
                         {k.quota > 0
                           ? `${money(k.quota_used)} / ${money(k.quota)}`
                           : `${money(k.quota_used)} / ∞`}
+                      </TableCell>
+                      <TableCell className="text-sm tabular-nums">
+                        {k.concurrency > 0 ? k.concurrency : "不限"}
                       </TableCell>
                       <TableCell className="text-sm text-muted-foreground">
                         {k.last_used_at ? (
@@ -167,7 +203,7 @@ export function KeysPanel({
                 {keys.length === 0 && (
                   <TableRow>
                     <TableCell
-                      colSpan={6}
+                      colSpan={7}
                       className="text-center text-muted-foreground"
                     >
                       组内暂无密钥，创建后客户端用该密钥访问 /v1/*

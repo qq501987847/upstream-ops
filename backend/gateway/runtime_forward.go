@@ -19,6 +19,7 @@ import (
 func (rt *Runtime) HandleForward(c *gin.Context, path string, kind protocolKind) {
 	// 尽早生成/透传 request id，保证后续任意错误体都可带上
 	reqID := rt.ensureGatewayRequestID(c)
+	requestStartedAt := time.Now()
 
 	auth, err := rt.Authenticate(c)
 	if err != nil {
@@ -26,6 +27,12 @@ func (rt *Runtime) HandleForward(c *gin.Context, path string, kind protocolKind)
 		return
 	}
 	key, group := auth.Key, auth.Group
+	releaseConcurrency, acquired := rt.acquireKeyConcurrency(key)
+	if !acquired {
+		rt.writeGatewayError(c, kind, http.StatusTooManyRequests, "rate_limit_error", "api key concurrency limit reached")
+		return
+	}
+	defer releaseConcurrency()
 
 	body, err := io.ReadAll(c.Request.Body)
 	if err != nil {
@@ -40,6 +47,10 @@ func (rt *Runtime) HandleForward(c *gin.Context, path string, kind protocolKind)
 	requestedModel := ExtractModelFromBody(body)
 	stream := ExtractStreamFlag(body)
 	serviceTier, reasoningEffort := ExtractMetaFromBody(body)
+	if isVisionPolicyEndpoint(path) && RequestHasVisualInput(body) && !rt.visionEnabledForModel(group, requestedModel) {
+		rt.writeGatewayError(c, kind, http.StatusBadRequest, "invalid_request_error", "visual input is not enabled for this model")
+		return
+	}
 	// thinking 是否开启：国产模型无 effort 档位时，按上游映射模型补默认 high（对齐 sub2api）
 	thinkingEnabled := bodyHasThinkingEnabled(body)
 	_ = rt.Keys.TouchLastUsed(key.ID, time.Now())
@@ -52,6 +63,15 @@ func (rt *Runtime) HandleForward(c *gin.Context, path string, kind protocolKind)
 
 	groupsByChannel := rt.loadGroupsByChannel(c.Request.Context(), routes)
 	groupMapping := ParseModelMapping(group.ModelMappingJSON)
+	if requestedModel != "" {
+		// Availability is checked against all configured routes here; the
+		// scheduler below still removes disabled/paused routes.
+		modelRouteAvailable := AnyRouteAllowsResolvedModel(routes, requestedModel, groupMapping)
+		if !modelRouteAvailable {
+			rt.writeGatewayError(c, kind, http.StatusServiceUnavailable, "model_not_found", "no route allows mapped upstream model")
+			return
+		}
+	}
 
 	// 组级重试策略
 	retryEnabled := group.RetryEnabled
@@ -94,6 +114,7 @@ func (rt *Runtime) HandleForward(c *gin.Context, path string, kind protocolKind)
 
 	for {
 		candidates := SortRoutes(routes, groupsByChannel, group.RateSortDirection, time.Now(), exclude)
+		candidates = FilterRoutesByResolvedModel(candidates, requestedModel, groupMapping)
 		if len(candidates) == 0 {
 			break
 		}
@@ -125,6 +146,7 @@ func (rt *Runtime) HandleForward(c *gin.Context, path string, kind protocolKind)
 		// 当前路由已进 exclude：失败后是否还有可顺延的其它路由。
 		// 没有下家时关闭首字超时，最后一枪老实等上游，而不是再掐 30s 直接 502。
 		remainingAfter := SortRoutes(routes, groupsByChannel, group.RateSortDirection, time.Now(), exclude)
+		remainingAfter = FilterRoutesByResolvedModel(remainingAfter, requestedModel, groupMapping)
 		attemptFTTimeout := rt.effectiveFirstTokenTimeout(
 			firstTokenTimeout,
 			retryEnabled, failoverEnabled,
@@ -153,7 +175,7 @@ func (rt *Runtime) HandleForward(c *gin.Context, path string, kind protocolKind)
 				}
 				rt.recordUsage(key, group, &route, target, reqID, requestedModel, upstreamModel, chain, UsageTokens{}, cand.EffectiveRate, cand.BillingRate, stream, 0, false, errInfo, 0, nil, c, usageRecordMeta{
 					InboundEndpoint: path, InboundProtocol: string(kind), ServiceTier: serviceTier, ReasoningEffort: attemptReasoningEffort,
-					Attempt: attemptNo, AttemptKind: attemptKind,
+					Attempt: attemptNo, AttemptKind: attemptKind, RequestStartedAt: requestStartedAt,
 				})
 				// 配置错误：不再重试同路由，进入顺延判断
 				break
@@ -200,6 +222,7 @@ func (rt *Runtime) HandleForward(c *gin.Context, path string, kind protocolKind)
 				UpstreamURL:       upstreamFullURL,
 				Attempt:           attemptNo,
 				AttemptKind:       attemptKind,
+				RequestStartedAt:  requestStartedAt,
 			}
 
 			start := time.Now()
@@ -216,9 +239,9 @@ func (rt *Runtime) HandleForward(c *gin.Context, path string, kind protocolKind)
 			)
 			if stream {
 				// 真流式：边读上游 SSE 边写客户端。Committed 后禁止 retry/failover。
-				res := rt.forwardStream(
+				res := rt.forwardStreamWithModels(
 					c.Request.Context(), c, target, upstreamPath, c.Request.Method, c.Request.Header, fwdBody,
-					kind, upstreamKind, upstreamModel, converted, attemptFTTimeout,
+					kind, upstreamKind, requestedModel, upstreamModel, converted, attemptFTTimeout,
 				)
 				status = res.Status
 				respHeaders = res.Headers
@@ -348,6 +371,7 @@ func (rt *Runtime) HandleForward(c *gin.Context, path string, kind protocolKind)
 				} else {
 					lastStatus = status
 					lastBody = rt.convertErrorBody(respBody, kind, upstreamKind, converted)
+					lastBody = RewriteResponseModel(lastBody, upstreamModel, requestedModel)
 					lastErr = fmt.Errorf("upstream status %d: %s", status, errInfo.Summary)
 				}
 				// 最后一次同路由尝试失败才进入冷却（客户端取消 / 重试关闭时不写冷却）
@@ -394,6 +418,7 @@ func (rt *Runtime) HandleForward(c *gin.Context, path string, kind protocolKind)
 			if status >= 400 {
 				errInfo := rt.buildUpstreamErrorInfoCfg(rt.gatewayRuntime(), nil, status, respHeaders, respBody, upstreamFullURL, c.Request.Method)
 				clientBody := rt.convertErrorBody(respBody, kind, upstreamKind, converted)
+				clientBody = RewriteResponseModel(clientBody, upstreamModel, requestedModel)
 				clientBody = rt.injectUpstreamOpsRequestID(clientBody, reqID)
 				rt.copyResponseHeaders(c.Writer.Header(), respHeaders)
 				c.Writer.Header().Del("Content-Length")
@@ -407,14 +432,17 @@ func (rt *Runtime) HandleForward(c *gin.Context, path string, kind protocolKind)
 
 			// 非流式成功：整包转换后写出
 			tokens := rt.parseUsageByKind(respBody, false, upstreamKind)
-			clientBody := rt.convertUpstreamResponse(respBody, kind, upstreamKind, upstreamModel, false, converted)
+			clientBody := rt.convertUpstreamResponse(respBody, kind, upstreamKind, requestedModel, false, converted)
+			clientBody = RewriteResponseModel(clientBody, upstreamModel, requestedModel)
 			if converted && rt.Log != nil && len(clientBody) == 0 && len(respBody) > 0 {
 				rt.Log.Warn("response convert produced empty body")
 			}
 			rt.copyResponseHeaders(c.Writer.Header(), respHeaders)
-			if converted {
+			if converted || upstreamModel != requestedModel {
 				c.Writer.Header().Del("Content-Length")
-				c.Header("Content-Type", "application/json")
+				if converted {
+					c.Header("Content-Type", "application/json")
+				}
 			}
 			c.Status(status)
 			_, _ = c.Writer.Write(clientBody)
@@ -598,8 +626,21 @@ func (rt *Runtime) resolveUpstreamTarget(route *storage.GatewayRoute) (*upstream
 		return nil, errors.New("missing upstream api key; run ensure-keys")
 	}
 	return &upstreamTarget{
-		BaseURL: strings.TrimRight(ch.SiteURL, "/"),
+		BaseURL: channelAPIBaseURL(ch),
 		APIKey:  secret,
 		Channel: ch,
 	}, nil
+}
+
+// channelAPIBaseURL separates the public website address from the API request
+// address. Older channels only have SiteURL, so an empty APIBaseURL keeps the
+// historical fallback behavior.
+func channelAPIBaseURL(ch *storage.Channel) string {
+	if ch == nil {
+		return ""
+	}
+	if base := strings.TrimSpace(ch.APIBaseURL); base != "" {
+		return strings.TrimRight(base, "/")
+	}
+	return strings.TrimRight(strings.TrimSpace(ch.SiteURL), "/")
 }

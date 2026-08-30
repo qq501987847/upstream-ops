@@ -1,9 +1,10 @@
-import { Loader2, Plus, RefreshCw } from "lucide-react"
+import { FlaskConical, Loader2, Plus, RefreshCw } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
+import { Switch } from "@/components/ui/switch"
 import {
   Select,
   SelectContent,
@@ -19,6 +20,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table"
+import { TableStateRow } from "@/components/table-state-row"
 import {
   Tooltip,
   TooltipContent,
@@ -166,6 +168,15 @@ export function ModelsPanel({
       >
         <RefreshCw className="size-3.5" /> 从渠道同步去重
       </Button>
+      <Button
+        className="h-9"
+        variant="outline"
+        onClick={() => modelItems.length > 0 && onOpenModelTest(modelItems[0])}
+        disabled={modelItems.length === 0}
+        title={modelItems.length === 0 ? "先同步或添加一个模型" : "选择模型并测试各路由"}
+      >
+        <FlaskConical className="size-3.5" /> 测试模型
+      </Button>
     </div>
 
     <div className="w-full min-w-0 space-y-2">
@@ -177,10 +188,11 @@ export function ModelsPanel({
         <Table className="w-full table-fixed">
           <TableHeader>
             <TableRow>
-              <TableHead className="w-[28%]">模型 ID</TableHead>
-              <TableHead className="w-[42%]">渠道-分组</TableHead>
-              <TableHead className="w-14 px-1 text-center">状态</TableHead>
-              <TableHead className="w-[22%] text-right">操作</TableHead>
+              <TableHead className="w-[23%]">模型 ID</TableHead>
+              <TableHead className="w-[34%]">渠道-分组</TableHead>
+              <TableHead className="w-[10%] px-1 text-center">视觉</TableHead>
+              <TableHead className="w-[9%] px-1 text-center">状态</TableHead>
+              <TableHead className="w-[24%] text-right">操作</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -297,6 +309,40 @@ export function ModelsPanel({
                       </div>
                     )}
                   </TableCell>
+                  <TableCell className="px-1 text-center align-top">
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <span className="inline-flex flex-col items-center gap-1">
+                          <Switch
+                            checked={m.vision_enabled === true}
+                            onCheckedChange={(checked) =>
+                              setModelItems(
+                                modelItems.map((item) =>
+                                  item.id === m.id
+                                    ? { ...item, vision_enabled: checked }
+                                    : item,
+                                ),
+                              )
+                            }
+                            aria-label={`允许 ${m.id} 接收图片输入`}
+                          />
+                          <span
+                            className={cn(
+                              "text-[10px] whitespace-nowrap",
+                              m.vision_enabled
+                                ? "text-emerald-600 dark:text-emerald-400"
+                                : "text-muted-foreground",
+                            )}
+                          >
+                            {m.vision_enabled ? "允许" : "关闭"}
+                          </span>
+                        </span>
+                      </TooltipTrigger>
+                      <TooltipContent side="top" className="max-w-xs text-xs">
+                        允许客户端为该公开模型提交图片输入。关闭时网关会在调用上游前拒绝图片请求。
+                      </TooltipContent>
+                    </Tooltip>
+                  </TableCell>
                   <TableCell className="px-1 text-center align-top text-xs">
                     {tests.length === 0 ? (
                       <span className="text-muted-foreground">—</span>
@@ -353,14 +399,9 @@ export function ModelsPanel({
               )
             })}
             {modelItems.length === 0 && (
-              <TableRow>
-                <TableCell
-                  colSpan={4}
-                  className="text-center text-muted-foreground"
-                >
-                  同步渠道模型或添加自定义模型
-                </TableCell>
-              </TableRow>
+              <TableStateRow colSpan={5} variant="empty">
+                同步渠道模型或添加自定义模型
+              </TableStateRow>
             )}
           </TableBody>
         </Table>
@@ -372,6 +413,7 @@ export function ModelsPanel({
         <li>
           • 添加自定义模型后，无需再同步，即可在「渠道-分组」列看到全部渠道并直接测试
         </li>
+        <li>• 视觉开关默认关闭；切换后请点击上方「保存」。它只控制图片请求准入，仍需测试上游实际是否支持视觉</li>
       </ul>
     </div>
 

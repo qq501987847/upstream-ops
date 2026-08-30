@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/bejix/upstream-ops/backend/config"
+	"github.com/bejix/upstream-ops/backend/crypto"
 	"github.com/bejix/upstream-ops/backend/storage"
 )
 
@@ -206,6 +207,77 @@ func TestFetchUpstreamModels_AppliesUserAgent(t *testing.T) {
 	}
 	if gotUA != "default-models-ua" {
 		t.Fatalf("empty UA should use default, got %q", gotUA)
+	}
+}
+
+func TestFetchUpstreamModels_PrefersAPIBaseURL(t *testing.T) {
+	var siteHits, apiHits int
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siteHits++
+		http.Error(w, "the website endpoint is not an API", http.StatusInternalServerError)
+	}))
+	defer site.Close()
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		apiHits++
+		if r.URL.Path != "/v1/models" {
+			t.Fatalf("API path = %q, want /v1/models", r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"api-model"}]}`))
+	}))
+	defer api.Close()
+
+	svc := NewService(nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	models, err := svc.fetchUpstreamModels(context.Background(), &storage.Channel{
+		SiteURL:    site.URL,
+		APIBaseURL: api.URL,
+	}, "sk", "")
+	if err != nil {
+		t.Fatalf("fetch via API endpoint: %v", err)
+	}
+	if len(models) != 1 || models[0] != "api-model" {
+		t.Fatalf("models = %v", models)
+	}
+	if siteHits != 0 || apiHits != 1 {
+		t.Fatalf("endpoint hits: site=%d api=%d", siteHits, apiHits)
+	}
+}
+
+func TestResolveUpstreamTarget_PrefersChannelAPIBaseURL(t *testing.T) {
+	db := openGatewayTestDB(t)
+	channels := storage.NewChannels(db)
+	cipher, err := crypto.NewCipher("gateway-api-base-target-test")
+	if err != nil {
+		t.Fatalf("cipher: %v", err)
+	}
+	secret, err := cipher.Encrypt("sk-upstream")
+	if err != nil {
+		t.Fatalf("encrypt: %v", err)
+	}
+	ch := &storage.Channel{
+		Name:           "api-base-target",
+		Type:           storage.ChannelTypeNewAPI,
+		SiteURL:        "https://website.example",
+		APIBaseURL:     "https://api.example/v1-root/",
+		Username:       "u",
+		PasswordCipher: secret,
+		CredentialMode: storage.CredentialModePassword,
+	}
+	if err := channels.Create(ch); err != nil {
+		t.Fatalf("create channel: %v", err)
+	}
+
+	svc := NewService(nil, nil, nil, nil, nil, channels, nil, cipher, nil)
+	target, err := svc.resolveUpstreamTarget(&storage.GatewayRoute{
+		SourceKind:         storage.GatewayRouteSourceMonitor,
+		SourceChannelID:    ch.ID,
+		SourceAPIKeyCipher: secret,
+	})
+	if err != nil {
+		t.Fatalf("resolve target: %v", err)
+	}
+	if target.BaseURL != "https://api.example/v1-root" {
+		t.Fatalf("target base URL = %q, want API base URL", target.BaseURL)
 	}
 }
 

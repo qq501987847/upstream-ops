@@ -64,9 +64,22 @@ type Service struct {
 	modelsCacheMu sync.Mutex
 	modelsCache   map[uint]modelsCacheEntry // keyed by group id
 
+	// 公开门户是一个独立、只读的边界：短期会话、状态缓存与轻量限流都只在
+	// 进程内保存，重启即撤销会话，不把 API Key 明文或门户令牌写入数据库。
+	publicPortalMu       sync.Mutex
+	publicPortalSessions map[string]publicPortalSession
+	publicPortalRates    map[string]publicPortalRateWindow
+	publicStatusCache    publicStatusCacheEntry
+
 	// 源分组列表缓存（ListAPIKeyGroups 远程调用昂贵；列表接口不再实时拉，运行时/保存仍可复用缓存）
 	channelGroupsCacheMu sync.Mutex
 	channelGroupsCache   map[uint]channelGroupsCacheEntry // keyed by channel id
+
+	// keyConcurrencyInFlight is intentionally process-local. A slot is held
+	// until forwarding finishes (for streams, including an upstream drain after
+	// a client disconnect), so one API key cannot bypass its limit with SSE.
+	keyConcurrencyMu       sync.Mutex
+	keyConcurrencyInFlight map[uint]int // keyed by gateway key id
 }
 
 type modelsCacheEntry struct {
@@ -92,19 +105,22 @@ func NewService(
 	log *slog.Logger,
 ) *Service {
 	s := &Service{
-		Groups:             groups,
-		Keys:               keys,
-		Routes:             routes,
-		Usage:              usage,
-		Prices:             prices,
-		Channels:           channels,
-		ChannelAPI:         channelAPI,
-		Cipher:             cipher,
-		Pricing:            NewPricingCatalog(prices),
-		Log:                log,
-		gatewayCfg:         config.GatewayConfig{}.WithDefaults(),
-		modelsCache:        map[uint]modelsCacheEntry{},
-		channelGroupsCache: map[uint]channelGroupsCacheEntry{},
+		Groups:                 groups,
+		Keys:                   keys,
+		Routes:                 routes,
+		Usage:                  usage,
+		Prices:                 prices,
+		Channels:               channels,
+		ChannelAPI:             channelAPI,
+		Cipher:                 cipher,
+		Pricing:                NewPricingCatalog(prices),
+		Log:                    log,
+		gatewayCfg:             config.GatewayConfig{}.WithDefaults(),
+		modelsCache:            map[uint]modelsCacheEntry{},
+		publicPortalSessions:   map[string]publicPortalSession{},
+		publicPortalRates:      map[string]publicPortalRateWindow{},
+		channelGroupsCache:     map[uint]channelGroupsCacheEntry{},
+		keyConcurrencyInFlight: map[uint]int{},
 	}
 	s.Admin = &AdminService{Service: s}
 	s.Runtime = &Runtime{Service: s}
@@ -138,6 +154,8 @@ func (s *Service) UpdateUpstreamConfig(cfg config.UpstreamConfig) {
 
 func (s *Service) UpdateGatewayConfig(cfg config.GatewayConfig) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.gatewayCfg = cfg.WithDefaults()
+	s.mu.Unlock()
+	// 配置中的公开模型白名单或积分比例一旦变化，不能继续返回上一份状态快照。
+	s.runtime().invalidatePublicStatusCache()
 }

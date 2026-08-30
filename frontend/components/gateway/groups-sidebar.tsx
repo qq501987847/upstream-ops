@@ -91,7 +91,7 @@ export function GroupsSidebar({
                   if (from > 0) moveGroup(from, g.id)
                 }}
                 className={cn(
-                  "group cursor-pointer space-y-1.5 rounded-lg border px-2.5 py-2 text-left outline-none transition-all duration-150",
+                  "group cursor-pointer space-y-1.5 rounded-none border px-2.5 py-2 text-left outline-none transition-[background-color,border-color,box-shadow,opacity] duration-150",
                   "focus-visible:ring-2 focus-visible:ring-ring/40 focus-visible:ring-offset-1",
                   selected
                     ? "border-primary/70 bg-primary/8 shadow-sm ring-1 ring-primary/20"
@@ -130,6 +130,9 @@ export function GroupsSidebar({
                       {g.status === "active" ? "启用" : "禁用"}
                     </Badge>
                   )}
+                  <Badge variant="outline" className="h-5 shrink-0 px-1.5 text-[10px]">
+                    {g.billing_mode === "per_request" ? "按次" : "Token"}
+                  </Badge>
                 </div>
                 {/* 第 2 行：描述 */}
                 <div

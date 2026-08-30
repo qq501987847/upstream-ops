@@ -100,5 +100,3 @@ export async function apiFetch<T = unknown>(
   }
   return body as T
 }
-
-export const TOKEN_STORAGE_KEY = TOKEN_KEY

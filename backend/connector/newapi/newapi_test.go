@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -31,6 +32,21 @@ func TestSetHTTPConfigAppliesUserAgentAndTimeout(t *testing.T) {
 	}
 	if _, err := c.getJSON(context.Background(), srv.URL, nil); err != nil {
 		t.Fatalf("getJSON: %v", err)
+	}
+}
+
+func TestNewUsesOriginalDefaultUserAgentUntilBrowserSessionIsApplied(t *testing.T) {
+	c := New()
+	if got := c.http.Header.Get("User-Agent"); got != "upstream-ops/0.1" {
+		t.Fatalf("default user agent = %q", got)
+	}
+
+	c.SetBrowserSession("Mozilla/5.0 test-browser", "cf_clearance=test")
+	if got := c.http.Header.Get("User-Agent"); got != "Mozilla/5.0 test-browser" {
+		t.Fatalf("browser user agent = %q", got)
+	}
+	if got := c.http.Header.Get("Cookie"); got != "cf_clearance=test" {
+		t.Fatalf("browser cookie = %q", got)
 	}
 }
 
@@ -62,6 +78,128 @@ func TestLoginAddsExtraParams(t *testing.T) {
 	}
 	if session.UserID != "7" || session.Cookie == "" {
 		t.Fatalf("session = %#v", session)
+	}
+}
+
+func TestCheckAuthBalanceAndCostsShareStatusAndSelfRequests(t *testing.T) {
+	statusCalls, selfCalls, statCalls := 0, 0, 0
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
+		statusCalls++
+		_, _ = w.Write([]byte(`{"success":true,"message":"","data":{"quota_per_unit":500000}}`))
+	})
+	mux.HandleFunc("/api/user/self", func(w http.ResponseWriter, r *http.Request) {
+		selfCalls++
+		_, _ = w.Write([]byte(`{"success":true,"message":"","data":{"quota":1000000,"used_quota":2000000}}`))
+	})
+	mux.HandleFunc("/api/log/self/stat", func(w http.ResponseWriter, r *http.Request) {
+		statCalls++
+		_, _ = w.Write([]byte(`{"success":true,"message":"","data":{"quota":500000}}`))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	c := New()
+	ch := &connector.Channel{SiteURL: srv.URL}
+	session := &connector.AuthSession{Cookie: "session=1", UserID: "7"}
+
+	// 模拟一次完整采集周期：EnsureSession(CheckAuth) → GetBalance → GetCosts 共用同一实例。
+	if err := c.CheckAuth(context.Background(), ch, session); err != nil {
+		t.Fatalf("CheckAuth: %v", err)
+	}
+	bal, err := c.GetBalance(context.Background(), ch, session)
+	if err != nil {
+		t.Fatalf("GetBalance: %v", err)
+	}
+	costs, err := c.GetCosts(context.Background(), ch, session)
+	if err != nil {
+		t.Fatalf("GetCosts: %v", err)
+	}
+
+	if bal.Balance != 2 {
+		t.Fatalf("balance = %v, want 2", bal.Balance)
+	}
+	if costs.TodayCost != 1 || costs.TotalCost != 4 {
+		t.Fatalf("costs = %#v, want today 1 / total 4", costs)
+	}
+	// 记忆化后整个周期 /api/status 与 /api/user/self 各只应命中上游一次。
+	if statusCalls != 1 {
+		t.Fatalf("status calls = %d, want 1", statusCalls)
+	}
+	if selfCalls != 1 {
+		t.Fatalf("self calls = %d, want 1", selfCalls)
+	}
+	if statCalls != 1 {
+		t.Fatalf("log stat calls = %d, want 1", statCalls)
+	}
+}
+
+func TestSelfCacheNotSharedAcrossSessions(t *testing.T) {
+	selfCalls := 0
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"success":true,"message":"","data":{"quota_per_unit":500000}}`))
+	})
+	mux.HandleFunc("/api/user/self", func(w http.ResponseWriter, r *http.Request) {
+		selfCalls++
+		_, _ = w.Write([]byte(`{"success":true,"message":"","data":{"quota":1000000}}`))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	c := New()
+	ch := &connector.Channel{SiteURL: srv.URL}
+	if err := c.CheckAuth(context.Background(), ch, &connector.AuthSession{Cookie: "session=a", UserID: "7"}); err != nil {
+		t.Fatalf("CheckAuth: %v", err)
+	}
+	// EnsureSession 可能中途刷新 session：换了凭据必须重新外呼，不得复用旧响应。
+	if _, err := c.GetBalance(context.Background(), ch, &connector.AuthSession{Cookie: "session=b", UserID: "7"}); err != nil {
+		t.Fatalf("GetBalance: %v", err)
+	}
+	if selfCalls != 2 {
+		t.Fatalf("self calls = %d, want 2 (per-credential cache)", selfCalls)
+	}
+}
+
+func TestRedeemCodeInvalidatesSelfCache(t *testing.T) {
+	selfCalls := 0
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"success":true,"message":"","data":{"quota_per_unit":500000}}`))
+	})
+	mux.HandleFunc("/api/user/self", func(w http.ResponseWriter, r *http.Request) {
+		selfCalls++
+		if selfCalls == 1 {
+			_, _ = w.Write([]byte(`{"success":true,"message":"","data":{"quota":500000}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"success":true,"message":"","data":{"quota":1500000}}`))
+	})
+	mux.HandleFunc("/api/user/topup", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"success":true,"message":"","data":1000000}`))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	c := New()
+	ch := &connector.Channel{SiteURL: srv.URL}
+	session := &connector.AuthSession{Cookie: "session=1", UserID: "7"}
+	if err := c.CheckAuth(context.Background(), ch, session); err != nil {
+		t.Fatalf("CheckAuth: %v", err)
+	}
+	if _, err := c.RedeemCode(context.Background(), ch, session, "gift"); err != nil {
+		t.Fatalf("RedeemCode: %v", err)
+	}
+	// 兑换后额度已变：GetBalance 必须重新外呼拿到新值，而不是吃 CheckAuth 的缓存。
+	bal, err := c.GetBalance(context.Background(), ch, session)
+	if err != nil {
+		t.Fatalf("GetBalance: %v", err)
+	}
+	if selfCalls != 2 {
+		t.Fatalf("self calls = %d, want 2 (cache invalidated after redeem)", selfCalls)
+	}
+	if bal.Balance != 3 {
+		t.Fatalf("balance = %v, want 3 (post-redeem value)", bal.Balance)
 	}
 }
 
@@ -337,6 +475,66 @@ func TestListAPIKeyGroups(t *testing.T) {
 	}
 }
 
+func TestGetRatesDiscoversAllGroupPlatformsFromUserModels(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/user/self/groups", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"success":true,"message":"","data":{"mixed":{"ratio":1.5,"desc":"混合分组"},"grok":{"ratio":0.8,"desc":"Grok"}}}`))
+	})
+	mux.HandleFunc("/api/user/models", func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("New-Api-User"); got != "7" {
+			t.Errorf("New-Api-User = %q, want 7", got)
+		}
+		switch r.URL.Query().Get("group") {
+		case "mixed":
+			_, _ = w.Write([]byte(`{"success":true,"message":"","data":["gpt-4.1","claude-sonnet-4","gemini-2.5-pro"]}`))
+		case "grok":
+			_, _ = w.Write([]byte(`{"success":true,"message":"","data":["grok-4"]}`))
+		default:
+			t.Errorf("unexpected group %q", r.URL.Query().Get("group"))
+		}
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	rates, err := New().GetRates(context.Background(), &connector.Channel{SiteURL: srv.URL}, &connector.AuthSession{
+		Cookie: "session=1",
+		UserID: "7",
+	})
+	if err != nil {
+		t.Fatalf("GetRates: %v", err)
+	}
+	byName := make(map[string]connector.RateResult, len(rates))
+	for _, rate := range rates {
+		byName[rate.ModelName] = rate
+	}
+	if got := byName["mixed"].Platforms; !reflect.DeepEqual(got, []string{"anthropic", "openai", "gemini"}) {
+		t.Fatalf("mixed platforms = %#v", got)
+	}
+	if got := byName["grok"].Platforms; !reflect.DeepEqual(got, []string{"grok"}) {
+		t.Fatalf("grok platforms = %#v", got)
+	}
+}
+
+func TestGetRatesKeepsRatesWhenPlatformDiscoveryFails(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/user/self/groups", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"success":true,"message":"","data":{"default":{"ratio":1,"desc":"默认"}}}`))
+	})
+	mux.HandleFunc("/api/user/models", func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	rates, err := New().GetRates(context.Background(), &connector.Channel{SiteURL: srv.URL}, &connector.AuthSession{Cookie: "session=1", UserID: "7"})
+	if err != nil {
+		t.Fatalf("GetRates: %v", err)
+	}
+	if len(rates) != 1 || rates[0].ModelName != "default" || len(rates[0].Platforms) != 0 {
+		t.Fatalf("rates = %#v", rates)
+	}
+}
+
 func TestGetAnnouncements(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
@@ -487,7 +685,8 @@ func TestCreateUpdateDeleteRevealAPIKey(t *testing.T) {
 
 	c := New()
 	session := &connector.AuthSession{Cookie: "session=1", UserID: "7"}
-	created, err := c.CreateAPIKey(context.Background(), &connector.Channel{SiteURL: srv.URL}, session, connector.APIKeyCreateRequest{
+	channel := &connector.Channel{SiteURL: "http://127.0.0.1:1", APIBaseURL: srv.URL}
+	created, err := c.CreateAPIKey(context.Background(), channel, session, connector.APIKeyCreateRequest{
 		Name:      "main",
 		CustomKey: "sk-custom",
 	})
@@ -497,7 +696,7 @@ func TestCreateUpdateDeleteRevealAPIKey(t *testing.T) {
 	if created.ID != 9 {
 		t.Fatalf("created id = %d, want 9", created.ID)
 	}
-	updated, err := c.UpdateAPIKey(context.Background(), &connector.Channel{SiteURL: srv.URL}, session, 9, connector.APIKeyUpdateRequest{
+	updated, err := c.UpdateAPIKey(context.Background(), channel, session, 9, connector.APIKeyUpdateRequest{
 		Status: strPtr("disabled"),
 	})
 	if err != nil {
@@ -506,10 +705,10 @@ func TestCreateUpdateDeleteRevealAPIKey(t *testing.T) {
 	if updated.Status != "disabled" {
 		t.Fatalf("updated status = %q", updated.Status)
 	}
-	if err := c.DeleteAPIKey(context.Background(), &connector.Channel{SiteURL: srv.URL}, session, 9); err != nil {
+	if err := c.DeleteAPIKey(context.Background(), channel, session, 9); err != nil {
 		t.Fatalf("DeleteAPIKey: %v", err)
 	}
-	key, err := c.RevealAPIKey(context.Background(), &connector.Channel{SiteURL: srv.URL}, session, 9)
+	key, err := c.RevealAPIKey(context.Background(), channel, session, 9)
 	if err != nil {
 		t.Fatalf("RevealAPIKey: %v", err)
 	}

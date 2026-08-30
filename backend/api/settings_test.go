@@ -35,11 +35,11 @@ func TestSaveSettingsKeepsAppVersion(t *testing.T) {
 	body := `{
 		"app":{"title":"New","notificationPrefix":"[New] "},
 		"auth":{"enabled":false,"username":"admin","password":"","tokenSecret":"","sessionTTLHours":168},
-		"scheduler":{"balanceCron":"37 */15 * * * *","rateCron":"13 */30 * * * *","concurrency":4,"retention":{"cron":"0 17 3 * * *","monitorLogsDays":30,"balanceSnapshotsDays":90,"notificationLogsDays":90,"announcementsDays":90}},
+		"scheduler":{"balanceCron":"37 */15 * * * *","rateCron":"13 */10 * * * *","concurrency":4,"retention":{"cron":"0 17 3 * * *","monitorLogsDays":30,"balanceSnapshotsDays":90,"notificationLogsDays":90,"announcementsDays":90}},
 		"notifications":{"batchRateChanges":true,"minChangePct":0,"balanceLowCooldownMinutes":60,"subscriptionDailyRemainingThresholdPct":0,"subscriptionWeeklyRemainingThresholdPct":0,"subscriptionMonthlyRemainingThresholdPct":0,"subscriptionExpiryThresholdHours":0,"subscriptionAlertCooldownMinutes":1440,"sendMaxAttempts":3},
 		"proxy":{"enabled":true,"versionCheckEnabled":true,"protocol":"socks5","host":"127.0.0.1","port":1080,"username":"u","password":"p"},
 		"upstream":{"timeoutSeconds":45,"userAgent":"custom-agent"},
-		"gateway":{"tempPauseSeconds":30,"forwardTimeoutSeconds":600,"modelsCacheTTLSeconds":60,"maxFailoverSwitches":8,"routeBatchConcurrency":8,"usageErrorBodyBytes":32768,"usageErrorMsgRunes":500,"usageErrorHeaderValueRunes":8192,"usageErrorHeadersJSONBytes":65536}
+		"gateway":{"tempPauseSeconds":30,"forwardTimeoutSeconds":600,"modelsCacheTTLSeconds":60,"maxFailoverSwitches":8,"routeBatchConcurrency":8,"usageErrorBodyBytes":32768,"usageErrorMsgRunes":500,"usageErrorHeaderValueRunes":8192,"usageErrorHeadersJSONBytes":65536,"publicBaseURL":"https://api.example.com/"}
 	}`
 	req := httptest.NewRequest(http.MethodPut, "/api/settings/config", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
@@ -67,5 +67,8 @@ func TestSaveSettingsKeepsAppVersion(t *testing.T) {
 	}
 	if got.Gateway.RouteBatchConcurrency != 8 || got.Gateway.ForwardTimeoutSeconds != 600 {
 		t.Fatalf("gateway = %#v", got.Gateway)
+	}
+	if got.Gateway.PublicBaseURL != "https://api.example.com" {
+		t.Fatalf("gateway public base URL = %q", got.Gateway.PublicBaseURL)
 	}
 }

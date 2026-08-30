@@ -26,6 +26,9 @@ type usageRecordMeta struct {
 	Attempt           int
 	AttemptKind       string
 	CooldownUntil     *time.Time
+	// RequestStartedAt is used for peak/off-peak price selection. It is the
+	// original client request start, not the completion time of a retry.
+	RequestStartedAt time.Time
 }
 
 // usageErrorInfo 失败请求的结构化错误信息（摘要 + 上游原文）。

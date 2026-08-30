@@ -59,6 +59,7 @@ type Deps struct {
 	Notifies      *storage.Notifications
 	Announcements *storage.UpstreamAnnouncements
 	Rates         *storage.Rates
+	Finance       *storage.Finance
 	MonLogs       *storage.MonitorLogs
 	ChannelSvc    channelService
 	Monitor       monitorService
@@ -112,7 +113,9 @@ func Register(r *gin.Engine, d *Deps) {
 		registerAnnouncements(api, d)
 		registerRates(api, d)
 		registerMonitorLogs(api, d)
+		registerUpstreamMonitors(api, d)
 		registerDashboard(api, d)
+		registerFinance(api, d)
 		registerSettings(api, d)
 		registerUpstreamSync(api, d)
 		registerGatewayAdmin(api, d)

@@ -29,6 +29,7 @@ import type {
   GatewayModelTestResult,
   GatewayProviderOption,
   GatewayRoute,
+  GatewayRouteModelsResult,
   GatewayUsageModelOption,
   GatewayUsagePage,
   GatewayUsageStats,
@@ -64,10 +65,12 @@ import {
   emptyPriceForm,
   ipListToText,
   mTokToPerToken,
+  parseModelWhitelistJSON,
   parseModelsJSON,
   perTokenToMTok,
   routeAccountRate,
   routeSourceKind,
+  serializeModelWhitelistJSON,
   sortGatewayRouteRows,
   testBusyKey,
   textToIPListJSON,
@@ -108,6 +111,9 @@ export function GatewayPage() {
   const [createdSecret, setCreatedSecret] = useState<string | null>(null)
 
   const [routeDrafts, setRouteDrafts] = useState<Partial<GatewayRoute>[]>([])
+  /** 路由 ID → 最近一次从实际上游读取的原始模型 ID */
+  const [routeModelsByID, setRouteModelsByID] = useState<Record<number, string[]>>({})
+  const [routeModelsLoading, setRouteModelsLoading] = useState<number | null>(null)
   const [providerOptions, setProviderOptions] = useState<GatewayProviderOption[]>([])
   const [sourceGroupsByChannel, setSourceGroupsByChannel] = useState<
     Record<number, RateSnapshot[]>
@@ -220,23 +226,15 @@ export function GatewayPage() {
       if (seq != null && seq !== loadSeqRef.current) return false
       const items = res.items ?? []
       setKeys(items)
-      // 先清空旧明文，避免短暂显示上一组密钥；reveal 后台并行，不阻塞切换
-      setKeySecrets({})
-      void Promise.all(
-        items.map(async (k) => {
-          try {
-            const r = await apiFetch<{ secret: string }>(`/gateway/keys/${k.id}/reveal`, {
-              method: "POST",
-            })
-            if (seq != null && seq !== loadSeqRef.current) return
-            if (r.secret) {
-              setKeySecrets((prev) => ({ ...prev, [k.id]: r.secret }))
-            }
-          } catch {
-            /* 单条 reveal 失败不阻塞列表 */
-          }
-        }),
-      )
+      // 明文按需 reveal（首次复制时才拉取）；这里只清理已不存在密钥的缓存
+      setKeySecrets((prev) => {
+        const alive = new Set(items.map((k) => k.id))
+        const next: Record<number, string> = {}
+        for (const [id, secret] of Object.entries(prev)) {
+          if (alive.has(Number(id))) next[Number(id)] = secret
+        }
+        return next
+      })
       return true
     } catch (e) {
       if (seq != null && seq !== loadSeqRef.current) return false
@@ -256,13 +254,58 @@ export function GatewayPage() {
     }
   }
 
+  /** 按需获取密钥明文：首次复制时才调用 reveal，结果缓存到 keySecrets，重复复制不再请求 */
+  const revealKeySecret = useCallback(async (keyID: number): Promise<string | null> => {
+    try {
+      const r = await apiFetch<{ secret: string }>(`/gateway/keys/${keyID}/reveal`, {
+        method: "POST",
+      })
+      if (!r.secret) return null
+      setKeySecrets((prev) => ({ ...prev, [keyID]: r.secret }))
+      return r.secret
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "获取密钥明文失败")
+      return null
+    }
+  }, [])
+
+  /** 倍率请求 in-flight 渠道 id 集合：并发去重（多路由共享渠道、StrictMode 双触发） */
+  const ratesInflightRef = useRef<Set<number>>(new Set())
+
   const loadSourceGroups = useCallback(async (channelID: number) => {
-    if (!channelID) return
+    if (!channelID || ratesInflightRef.current.has(channelID)) return
+    ratesInflightRef.current.add(channelID)
     try {
       const list = await apiFetch<RateSnapshot[]>(`/channels/${channelID}/rates`)
       setSourceGroupsByChannel((prev) => ({ ...prev, [channelID]: list }))
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "加载源分组失败")
+    } finally {
+      ratesInflightRef.current.delete(channelID)
+    }
+  }, [])
+
+  /** 批量拉取多渠道倍率：一次 /channels/rates?ids=… 替代逐路由 N 次请求 */
+  const loadSourceGroupsBatch = useCallback(async (channelIDs: number[]) => {
+    const pending = Array.from(new Set(channelIDs))
+      .filter((id) => id > 0 && !ratesInflightRef.current.has(id))
+      .sort((a, b) => a - b)
+    if (pending.length === 0) return
+    for (const id of pending) ratesInflightRef.current.add(id)
+    try {
+      // 响应为 { 渠道ID: RateSnapshot[] }，与 useChannelRatesMap 走同一批量接口
+      const res = await apiFetch<Record<string, RateSnapshot[]>>(
+        `/channels/rates?ids=${pending.join(",")}`,
+      )
+      setSourceGroupsByChannel((prev) => {
+        const next = { ...prev }
+        for (const id of pending) next[id] = res?.[String(id)] ?? []
+        return next
+      })
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "加载源分组失败")
+    } finally {
+      for (const id of pending) ratesInflightRef.current.delete(id)
     }
   }, [])
 
@@ -275,15 +318,14 @@ export function GatewayPage() {
         if (seq != null && seq !== loadSeqRef.current) return
         const items = res.items ?? []
         setRouteDrafts(items.map((r) => ({ ...r })))
-        for (const r of items) {
-          if (r.source_channel_id) void loadSourceGroups(r.source_channel_id)
-        }
+        // 批量拉取全部来源渠道的倍率：共享渠道去重后只发一次请求
+        void loadSourceGroupsBatch(items.map((r) => r.source_channel_id ?? 0))
       } catch (e) {
         if (seq != null && seq !== loadSeqRef.current) return
         toast.error(e instanceof Error ? e.message : "加载路由失败")
       }
     },
-    [loadSourceGroups],
+    [loadSourceGroupsBatch],
   )
 
   /** 将组配置同步到右侧本地草稿（映射 / 模型 / 倍率方向） */
@@ -306,6 +348,8 @@ export function GatewayPage() {
       setKeys([])
       setKeySecrets({})
       setRouteDrafts([])
+      setRouteModelsByID({})
+      setRouteModelsLoading(null)
       setModelTestResults({})
       setModelTesting(null)
       setModelTestOpen(false)
@@ -474,16 +518,44 @@ export function GatewayPage() {
     }
   }, [])
 
+  /** 各 Tab 数据懒加载标记：首次激活才拉取，来回切换不重复请求（ref 兼容 StrictMode 双触发） */
+  const providerOptionsLoadedRef = useRef(false)
+  const pricesLoadedRef = useRef(false)
+  const usageLoadedRef = useRef(false)
+  /** 使用记录 Tab 是否已激活过：激活前不拉筛选下拉（密钥 / 模型聚合） */
+  const [usageActivated, setUsageActivated] = useState(false)
+
+  // 首次挂载只加载主视图的网关组；providers / usage / prices 数据推迟到对应 Tab 首次打开
   useEffect(() => {
     void loadGroups()
-    void loadPrices()
-    void loadProviderOptions()
-    // 使用记录默认加载全部网关组，与左侧选中组无关
-    void loadUsage({ groupID: "all", page: 1, pageSize: 50 })
-  }, [loadGroups, loadPrices, loadProviderOptions, loadUsage])
+  }, [loadGroups])
 
-  // 模型下拉随组 / 密钥 / 时间范围变化重新聚合（不含模型自身筛选）
+  // Tab 首次激活时按需拉取对应数据
   useEffect(() => {
+    if (
+      !providerOptionsLoadedRef.current &&
+      (mainTab === "providers" ||
+        (mainTab === "gateway" && (configTab === "routes" || configTab === "models")))
+    ) {
+      // 直连渠道选项同时服务 providers Tab 与网关 Tab 的路由 / 模型子页
+      providerOptionsLoadedRef.current = true
+      void loadProviderOptions()
+    }
+    if (mainTab === "prices" && !pricesLoadedRef.current) {
+      pricesLoadedRef.current = true
+      void loadPrices()
+    }
+    if (mainTab === "usage" && !usageLoadedRef.current) {
+      usageLoadedRef.current = true
+      setUsageActivated(true)
+      // 使用记录默认加载全部网关组，与左侧选中组无关
+      void loadUsage({ groupID: "all", page: 1, pageSize: 50 })
+    }
+  }, [mainTab, configTab, loadProviderOptions, loadPrices, loadUsage])
+
+  // 模型下拉随组 / 密钥 / 时间范围变化重新聚合（不含模型自身筛选）；usage Tab 打开前不拉
+  useEffect(() => {
+    if (!usageActivated) return
     void loadUsageModels({
       groupID: usageGroupFilter,
       keyID: usageKeyFilter,
@@ -491,6 +563,7 @@ export function GatewayPage() {
       to: usageTo,
     })
   }, [
+    usageActivated,
     usageGroupFilter,
     usageKeyFilter,
     usageFrom,
@@ -664,10 +737,11 @@ export function GatewayPage() {
     void loadUsage(usageQueryOpts(next, usagePageSize))
   }
 
-  // 使用记录：网关组变更时刷新密钥选项（选组=排除非本组；全部=全部密钥可选）
+  // 使用记录：网关组变更时刷新密钥选项（选组=排除非本组；全部=全部密钥可选）；usage Tab 打开前不拉
   useEffect(() => {
+    if (!usageActivated) return
     void refreshUsageKeys(usageGroupFilter, groups)
-  }, [usageGroupFilter, groups, refreshUsageKeys])
+  }, [usageActivated, usageGroupFilter, groups, refreshUsageKeys])
 
   useEffect(() => {
     if (!selectedGroup) {
@@ -682,7 +756,6 @@ export function GatewayPage() {
     }
     void reloadGroupDetail(selectedGroup)
     // 仅在切换组时重载密钥/路由；使用记录独立，不受网关组影响
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedGroup?.id, reloadGroupDetail])
 
   function openCreateGroup() {
@@ -705,6 +778,8 @@ export function GatewayPage() {
       failover_on_4xx: !!g.failover_on_4xx,
       cooldown_seconds: String(g.cooldown_seconds ?? 30),
       first_token_timeout_sec: String(g.first_token_timeout_sec ?? 0),
+      billing_mode: g.billing_mode === "per_request" ? "per_request" : "token",
+      per_request_price: String(g.per_request_price ?? 0),
       user_agent: g.user_agent ?? "",
     })
     setGroupDialogOpen(true)
@@ -726,6 +801,18 @@ export function GatewayPage() {
     if (firstTokenTimeout < 0) firstTokenTimeout = 0
     if (firstTokenTimeout > 0 && firstTokenTimeout < 1) firstTokenTimeout = 1
     if (firstTokenTimeout > 300) firstTokenTimeout = 300
+    const perRequestPrice = Number(groupForm.per_request_price)
+    if (
+      groupForm.billing_mode === "per_request" &&
+      (!Number.isFinite(perRequestPrice) || perRequestPrice <= 0)
+    ) {
+      toast.error("按请求计费时，价格必须大于 0")
+      return
+    }
+    if (!Number.isFinite(perRequestPrice) || perRequestPrice < 0) {
+      toast.error("按请求价格必须是非负数字")
+      return
+    }
     const policy = {
       rate_resort_enabled: groupForm.rate_resort_enabled,
       retry_enabled: groupForm.retry_enabled,
@@ -735,6 +822,8 @@ export function GatewayPage() {
       failover_on_4xx: groupForm.failover_on_4xx,
       cooldown_seconds: cooldownSeconds,
       first_token_timeout_sec: firstTokenTimeout,
+      billing_mode: groupForm.billing_mode,
+      per_request_price: perRequestPrice,
       user_agent: groupForm.user_agent.trim(),
     }
     setBusy(true)
@@ -848,6 +937,7 @@ export function GatewayPage() {
       name: k.name,
       status: k.status === "disabled" ? "disabled" : "active",
       quota: String(k.quota ?? 0),
+      concurrency: String(k.concurrency ?? 0),
       ip_whitelist: ipListToText(k.ip_whitelist),
       ip_blacklist: ipListToText(k.ip_blacklist),
       use_custom_key: false,
@@ -866,6 +956,11 @@ export function GatewayPage() {
       return
     }
     const customKey = keyForm.use_custom_key ? keyForm.custom_key.trim() : ""
+		const concurrency = Number(keyForm.concurrency)
+		if (!Number.isInteger(concurrency) || concurrency < 0 || concurrency > 10_000) {
+			toast.error("并发上限请输入 0 到 10000 的整数")
+			return
+		}
     if (!editingKey && keyForm.use_custom_key && !customKey) {
       toast.error("请填写自定义密钥")
       return
@@ -879,6 +974,7 @@ export function GatewayPage() {
             name,
             status: keyForm.status,
             quota: Number(keyForm.quota) || 0,
+				concurrency,
             ip_whitelist: textToIPListJSON(keyForm.ip_whitelist),
             ip_blacklist: textToIPListJSON(keyForm.ip_blacklist),
             reset_quota_used: keyForm.reset_quota_used || undefined,
@@ -889,6 +985,7 @@ export function GatewayPage() {
         const body: Record<string, unknown> = {
           name,
           quota: Number(keyForm.quota) || 0,
+			concurrency,
           ip_whitelist: textToIPListJSON(keyForm.ip_whitelist),
           ip_blacklist: textToIPListJSON(keyForm.ip_blacklist),
         }
@@ -986,6 +1083,9 @@ export function GatewayPage() {
             billing_rate_multiplier: value > 0 ? value : 1,
             enabled: r.enabled !== false,
             model_mapping: r.model_mapping ?? "",
+            model_whitelist: serializeModelWhitelistJSON(
+              parseModelWhitelistJSON(r.model_whitelist),
+            ),
             upstream_protocol: r.upstream_protocol ?? "auto",
             concurrency: r.concurrency ?? 10,
             user_agent_mode: uaMode,
@@ -1017,6 +1117,9 @@ export function GatewayPage() {
           billing_rate_multiplier: accountRate > 0 ? accountRate : 1,
           enabled: r.enabled !== false,
           model_mapping: r.model_mapping ?? "",
+          model_whitelist: serializeModelWhitelistJSON(
+            parseModelWhitelistJSON(r.model_whitelist),
+          ),
           upstream_protocol: r.upstream_protocol ?? "auto",
           concurrency: r.concurrency ?? 10,
           user_agent_mode: uaMode,
@@ -1082,6 +1185,39 @@ export function GatewayPage() {
     }
   }
 
+  async function discoverRouteModels(routeID: number): Promise<string[]> {
+    if (!routeID || routeModelsLoading != null) return []
+    setRouteModelsLoading(routeID)
+    try {
+      const res = await apiFetch<GatewayRouteModelsResult>(
+        `/gateway/routes/${routeID}/models`,
+      )
+      const models = Array.from(
+        new Set(
+          (res.models ?? [])
+            .map((model) => model.trim())
+            .filter(Boolean),
+        ),
+      )
+      setRouteModelsByID((prev) => ({ ...prev, [routeID]: models }))
+      if (!res.ok) {
+        toast.error(res.skip_reason || res.error || "获取实际上游模型失败")
+        return []
+      }
+      if (models.length === 0) {
+        toast.message("上游返回了空模型列表")
+      } else {
+        toast.success(`已获取 ${models.length} 个实际上游模型`)
+      }
+      return models
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "获取实际上游模型失败")
+      return []
+    } finally {
+      setRouteModelsLoading(null)
+    }
+  }
+
   async function loadDefaultPrices(query = defaultsQuery) {
     setDefaultsLoading(true)
     try {
@@ -1112,10 +1248,13 @@ export function GatewayPage() {
   function applyDefaultAsOverride(p: ModelDefaultPrice) {
     setPriceForm({
       model_name: p.model_name,
+      currency: "CNY_EQ_USD",
       input_mtok: perTokenToMTok(p.input_price_per_token),
       output_mtok: perTokenToMTok(p.output_price_per_token),
       cache_create_mtok: perTokenToMTok(p.cache_creation_price_per_token),
       cache_read_mtok: perTokenToMTok(p.cache_read_price_per_token),
+      tiers_json: "[]",
+      peak_windows_json: "[]",
       enabled: true,
     })
     setDefaultsOpen(false)
@@ -1123,12 +1262,21 @@ export function GatewayPage() {
   }
 
   function fillPriceFormFromOverride(p: ModelPriceOverride) {
+    const tiersJSON =
+      p.tiers_json?.trim() ||
+      (Array.isArray(p.tiers) ? JSON.stringify(p.tiers) : "[]")
+    const peakWindowsJSON =
+      p.peak_windows_json?.trim() ||
+      (Array.isArray(p.peak_windows) ? JSON.stringify(p.peak_windows) : "[]")
     setPriceForm({
       model_name: p.model_name,
+      currency: p.currency || "USD",
       input_mtok: perTokenToMTok(p.input_price_per_token),
       output_mtok: perTokenToMTok(p.output_price_per_token),
       cache_create_mtok: perTokenToMTok(p.cache_creation_price_per_token),
       cache_read_mtok: perTokenToMTok(p.cache_read_price_per_token),
+      tiers_json: tiersJSON,
+      peak_windows_json: peakWindowsJSON,
       enabled: p.enabled !== false,
     })
   }
@@ -1139,7 +1287,11 @@ export function GatewayPage() {
     // 未点「保存」的自定义模型也要带上，避免同步结果覆盖后丢失
     const localCustom = modelItems
       .filter((m) => m.source === "custom" && m.id.trim())
-      .map((m) => ({ id: m.id.trim(), source: "custom" as const }))
+      .map((m) => ({
+        id: m.id.trim(),
+        source: "custom" as const,
+        vision_enabled: m.vision_enabled === true,
+      }))
     // 输入框里尚未点「添加自定义」的 ID，一并保留
     const pendingID = customModel.trim()
     if (
@@ -1147,7 +1299,7 @@ export function GatewayPage() {
       !localCustom.some((m) => m.id === pendingID) &&
       !modelItems.some((m) => m.id === pendingID)
     ) {
-      localCustom.push({ id: pendingID, source: "custom" })
+      localCustom.push({ id: pendingID, source: "custom", vision_enabled: false })
     }
     try {
       const res = await apiFetch<GatewayModelSyncResult>(
@@ -1210,6 +1362,13 @@ export function GatewayPage() {
     setModelTestTarget(m)
     setModelTestDialogResults(modelTestResults[m.id] ?? [])
     setModelTestOpen(true)
+  }
+
+  function selectModelTest(modelID: string) {
+    const model = modelItems.find((item) => item.id === modelID)
+    if (!model) return
+    setModelTestTarget(model)
+    setModelTestDialogResults(modelTestResults[model.id] ?? [])
   }
 
   async function runModelTestFor(modelID: string, routeID?: number) {
@@ -1288,16 +1447,31 @@ export function GatewayPage() {
       toast.error("请填写模型名")
       return
     }
+    for (const [label, raw] of [
+      ["阶梯价格", priceForm.tiers_json],
+      ["晚高峰窗口", priceForm.peak_windows_json],
+    ] as const) {
+      try {
+        const parsed = JSON.parse(raw || "[]")
+        if (!Array.isArray(parsed)) throw new Error("必须是数组")
+      } catch (e) {
+        toast.error(`${label} JSON 无效：${e instanceof Error ? e.message : "请输入数组"}`)
+        return
+      }
+    }
     setBusy(true)
     try {
       await apiFetch("/gateway/prices", {
         method: "PUT",
         body: JSON.stringify({
           model_name: model,
+          currency: priceForm.currency,
           input_price_per_token: mTokToPerToken(priceForm.input_mtok),
           output_price_per_token: mTokToPerToken(priceForm.output_mtok),
           cache_creation_price_per_token: mTokToPerToken(priceForm.cache_create_mtok),
           cache_read_price_per_token: mTokToPerToken(priceForm.cache_read_mtok),
+          tiers_json: priceForm.tiers_json || "[]",
+          peak_windows_json: priceForm.peak_windows_json || "[]",
           enabled: priceForm.enabled,
         }),
       })
@@ -1377,11 +1551,8 @@ export function GatewayPage() {
           <TabsTrigger value="gateway" className="gap-1.5 px-4 py-2">
             <Layers className="size-3.5" /> 网关
           </TabsTrigger>
-          <TabsTrigger
-            value="providers"
-            className="gap-1.5 px-4 py-2"
-            onClick={() => void loadProviderOptions()}
-          >
+          {/* 直连渠道选项由 Tab 首次激活的 effect 懒加载，切换不再重复请求 */}
+          <TabsTrigger value="providers" className="gap-1.5 px-4 py-2">
             <Route className="size-3.5" /> 直连渠道
           </TabsTrigger>
           <TabsTrigger value="usage" className="gap-1.5 px-4 py-2">
@@ -1438,12 +1609,19 @@ export function GatewayPage() {
                         {groupLoading ? (
                           <Loader2 className="size-3.5 animate-spin text-muted-foreground" />
                         ) : (
-                          <Badge
-                            variant={selectedGroup.status === "active" ? "default" : "secondary"}
-                            className="h-5 px-1.5 text-[10px]"
-                          >
-                            {selectedGroup.status === "active" ? "启用" : "禁用"}
-                          </Badge>
+                          <>
+                            <Badge
+                              variant={selectedGroup.status === "active" ? "default" : "secondary"}
+                              className="h-5 px-1.5 text-[10px]"
+                            >
+                              {selectedGroup.status === "active" ? "启用" : "禁用"}
+                            </Badge>
+                            <Badge variant="outline" className="h-5 px-1.5 text-[10px]">
+                              {selectedGroup.billing_mode === "per_request"
+                                ? `按次 $${Number(selectedGroup.per_request_price ?? 0).toFixed(4)}`
+                                : "Token"}
+                            </Badge>
+                          </>
                         )}
                       </div>
                       {selectedGroup.description ? (
@@ -1466,7 +1644,7 @@ export function GatewayPage() {
                     value={configTab}
                     onValueChange={(v) => setConfigTab(v as ConfigTab)}
                     className={cn(
-                      "space-y-3 transition-all duration-200",
+                      "space-y-3 transition-[opacity,transform] duration-200",
                       groupLoading
                         ? "pointer-events-none translate-y-0.5"
                         : "translate-y-0 animate-in fade-in-0 duration-200",
@@ -1490,6 +1668,7 @@ export function GatewayPage() {
                         keySecrets={keySecrets}
                         busy={busy}
                         refreshing={keysRefreshing}
+                        onRevealSecret={revealKeySecret}
                         onRefresh={() => void refreshKeys()}
                         onCreate={openCreateKey}
                         onEdit={openEditKey}
@@ -1510,9 +1689,13 @@ export function GatewayPage() {
                         sortedRouteRows={sortedRouteRows}
                         channelList={channelList}
                         providerOptions={providerOptions}
+                        modelOptions={modelSuggestions}
+                        routeModelsByID={routeModelsByID}
+                        routeModelsLoading={routeModelsLoading}
                         sourceGroupsByChannel={sourceGroupsByChannel}
                         onLoadSourceGroups={(id) => void loadSourceGroups(id)}
                         onLoadProviderOptions={() => void loadProviderOptions()}
+                        onDiscoverRouteModels={discoverRouteModels}
                         onSaveRoutes={() => void saveRoutes()}
                         onEnsureKeys={() => void ensureKeys()}
                         onClearRoutePause={(id) => void clearRoutePause(id)}
@@ -1612,11 +1795,13 @@ export function GatewayPage() {
           }
         }}
         modelTestTarget={modelTestTarget}
+        modelOptions={modelItems}
         modelTestDialogResults={modelTestDialogResults}
         modelTesting={modelTesting}
         routeDrafts={routeDrafts}
         channelNameByID={channelNameByID}
         providerNameByID={providerNameByID}
+        onModelSelect={selectModelTest}
         onRunModelTest={(routeID) => void runModelTest(routeID)}
       />
 

@@ -7,6 +7,9 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+// maxTrendDays 趋势查询 days 参数上限（一年），防止超大参数导致全表聚合。
+const maxTrendDays = 365
+
 // registerDashboard 提供首页所需聚合视图。
 func registerDashboard(g *gin.RouterGroup, d *Deps) {
 	g.GET("/dashboard/summary", func(c *gin.Context) { dashboardSummary(c, d) })
@@ -83,17 +86,24 @@ func dashboardSummary(c *gin.Context, d *Deps) {
 		return
 	}
 
+	todayChangeCount, err := d.Rates.CountChangesToday()
+	if err != nil {
+		fail(c, http.StatusInternalServerError, err)
+		return
+	}
+
 	c.JSON(http.StatusOK, gin.H{
 		"data": gin.H{
-			"total_channels":      len(channels),
-			"active_channels":     activeCount,
-			"failed_channels":     failedCount,
-			"total_balance":       totalBalance,
-			"today_total_cost":    todayTotalCost,
-			"total_cost":          totalCost,
-			"lowest_balance":      lowest,
-			"channels":            stats,
-			"recent_rate_changes": recentChanges,
+			"total_channels":          len(channels),
+			"active_channels":         activeCount,
+			"failed_channels":         failedCount,
+			"total_balance":           totalBalance,
+			"today_total_cost":        todayTotalCost,
+			"total_cost":              totalCost,
+			"lowest_balance":          lowest,
+			"channels":                stats,
+			"recent_rate_changes":     recentChanges,
+			"today_rate_change_count": todayChangeCount,
 		},
 	})
 }
@@ -102,6 +112,10 @@ func dashboardBalanceTrend(c *gin.Context, d *Deps) {
 	days, _ := strconv.Atoi(c.DefaultQuery("days", "7"))
 	if days <= 0 {
 		days = 7
+	}
+	// 防御超大 days 拉全表/撑爆响应：上限一年
+	if days > maxTrendDays {
+		days = maxTrendDays
 	}
 	trend, err := d.Rates.AggregateBalanceTrend(days)
 	if err != nil {
@@ -115,6 +129,10 @@ func dashboardCostTrend(c *gin.Context, d *Deps) {
 	days, _ := strconv.Atoi(c.DefaultQuery("days", "7"))
 	if days <= 0 {
 		days = 7
+	}
+	// 防御超大 days 拉全表/撑爆响应：上限一年
+	if days > maxTrendDays {
+		days = maxTrendDays
 	}
 	trend, err := d.Rates.AggregateCostTrend(days)
 	if err != nil {

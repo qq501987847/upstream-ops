@@ -82,7 +82,7 @@ UpstreamOps 主要解决这些痛点：
 - **首字超时**（可选）：在仍有可顺延路由时，对首字节等待限时，加速切换到下一条路由。
 - User-Agent：路由级 `passthrough` / `group` / `custom`；管理侧拉模型、探测会回落默认 UA。
 - 使用记录对齐 sub2api 字段：endpoint、协议、tokens（含缓存读写分桶）、费用、延迟、首字延迟、成功/失败与上游错误详情；提供列表、stats、模型筛选项与清理。
-- 计费：内置单价表（可覆盖）+ `actual_cost = base_cost × 账号计费倍率`（与上游同步倍率换算一致）。
+- 计费支持两种模式：Token 模式按模型输入/输出单价与账号倍率计算；按请求模式按组设置最终 USD/次价格，内部失败重试/顺延不重复扣费。
 - 运行时参数（系统设置 `gateway` 段可热更新）：转发超时、模型列表缓存 TTL、默认暂停秒数、批量运维并发、用量错误落库截断等。
 - 管理入口：Dock「请求网关」页面（`/gateway`）；管理 API 前缀 `/api/gateway/*`（需后台鉴权）。
 
@@ -109,7 +109,7 @@ UpstreamOps 主要解决这些痛点：
 - 支持为同步账号选择测试模型；测试失败时会禁用对应目标账号调度。
 - 分组名称模板支持 `{同步分组ID}`、`{渠道ID}`、`{源分组ID}` 占位符。
 - 支持手动应用同步、删除托管对象和分页查看执行日志。
-- 倍率定时扫描完成后会自动重新应用已启用的同步分组。
+- 倍率定时扫描完成后，仅当本轮有源渠道倍率/分组结构变化时，才自动重新应用引用了这些渠道的已启用同步分组；Apply 时远端账号关键配置（倍率/优先级/权重等）未变则跳过 Update。
 - 同步分组变更和应用结果可通过 `upstream_sync_group_changed` 事件通知。
 
 ### 余额与消费监控
@@ -289,7 +289,7 @@ ADMIN_USERNAME=admin
 ADMIN_PASSWORD=请替换为强密码
 ```
 
-Docker 默认拉取 `ghcr.io/bejix/upstream-ops:${IMAGE_TAG:-latest}`，不会在本机编译镜像。配置和数据都会写入宿主机项目目录下的 `data/`。
+Compose 默认直接使用当前检出的源码构建镜像（`IMAGE_TAG` 只用于命名本地镜像）。配置和数据都会写入宿主机项目目录下的 `data/`，因此 Docker 实例与本地开发可以共享同一个 SQLite 文件。
 
 启动：
 
@@ -306,17 +306,22 @@ http://localhost:8080
 默认数据文件在容器内：
 
 ```text
-/app/data/upstream-ops.db
+/var/lib/upstream-ops/upstream-ops.db
 ```
 
-宿主机对应文件是项目根目录下的 `data/upstream-ops.db`。系统设置配置文件会持久化到 `data/config.yaml`。
+宿主机对应文件是项目根目录下的 `data/upstream-ops.db`。系统设置配置文件会持久化到 `data/config.yaml`。Compose 启动时会把同一目录分别以可写、只读方式挂载并进行校验；若数据路径不是持久化宿主机挂载，服务会拒绝启动，避免重启后静默创建空 SQLite 库。
+
+### 使用预构建镜像（可选）
+
+如需使用仓库镜像而不是本地构建，请将 `docker-compose.yml` 中的 `build:` 替换为
+`image:` 并明确锁定版本。涉及本地数据库结构或网关行为时，不要直接使用未经审查的 `latest`。
 
 ### 固定镜像版本
 
 默认镜像 Tag 来自 `.env`：
 
 ```env
-IMAGE_TAG=latest
+IMAGE_TAG=pure
 ```
 
 生产环境建议锁定具体版本，例如：
@@ -350,7 +355,7 @@ MYSQL_PORT=33069
 
 ```env
 HTTP_PORT=8080
-IMAGE_TAG=latest
+IMAGE_TAG=pure
 SERVER_MODE=release
 LOG_LEVEL=info
 ```
@@ -401,13 +406,20 @@ AUTH_TOKEN_SECRET=
 ### 后端
 
 ```bash
-go run ./cmd/server
+# 在仓库根目录执行；这就是 Compose 挂载的同一份数据库。
+DATABASE_PATH="$PWD/data/upstream-ops.db" go run ./cmd/server
 ```
 
 默认后端端口：
 
 ```text
 8418
+```
+
+如果要读取 `data/config.yaml`，请显式传入配置文件，并覆盖其中仅适用于容器的数据库路径：
+
+```bash
+DATABASE_PATH="$PWD/data/upstream-ops.db" go run ./cmd/server -config data/config.yaml
 ```
 
 ### 前端
@@ -467,6 +479,11 @@ gateway:
   usageErrorMsgRunes: 500
   usageErrorHeaderValueRunes: 8192
   usageErrorHeadersJSONBytes: 65536
+  # 对外只读门户：开启前必须先设置 auth.enabled: true
+  publicPortalEnabled: false
+  publicModels: [] # 匿名状态页允许展示的模型 ID
+  publicBaseURL: "" # 可选：展示给 API Key 持有者的公网 Base URL
+  pointsPerUSD: 10000 # 仅展示折算：1 USD = N 积分
 ```
 
 - `proxy.enabled`：是否启用全局代理。
@@ -477,6 +494,10 @@ gateway:
 - `upstream.timeoutSeconds`：访问上游站点的请求超时时间。
 - `upstream.userAgent`：访问上游站点时使用的 `User-Agent`（网关管理侧拉模型/探测的默认 UA 回落值）。
 - `gateway.*`：请求转发网关运行时参数（转发超时、模型列表缓存、临时暂停、批量运维并发、用量错误落库截断等），可在系统设置中热更新。
+- `gateway.publicPortalEnabled`：开启匿名模型状态页和 API Key 持有者自助门户；必须同时开启 `auth.enabled=true`，否则服务会拒绝保存/应用/启动该组合，避免管理面裸露。
+- `gateway.publicModels`：允许匿名状态页显示的模型 ID 白名单；状态来自已有真实请求的被动聚合，不会新增探测。
+- `gateway.publicBaseURL`：可选的公网 API Base URL，会在持有者门户中用于一键复制；必须是完整 `http(s)` 地址。留空时门户会提示持有者联系管理员设置。
+- `gateway.pointsPerUSD`：积分展示兑换比例。真实网关配额和扣费仍以 USD 的 `quota / quota_used` 为准；改比例会同步重算展示积分，不是独立储值账本。
 - `proxy.enabled=false` 时，即使上游渠道、通知渠道或验证码服务开启 `proxy_enabled`，也不会走代理。
 
 代理测试接口：
@@ -822,18 +843,20 @@ POST /api/channels/:id/clear-login-info
 | **直连渠道 (Provider)** | 网关内维护的 base URL + API Key + 默认计费倍率等，无需先做成监控渠道 |
 | **模型映射** | 客户端模型名 → 上游模型名；组映射与路由映射可叠加（先路由后组）；支持 `"*"` 通配 |
 | **模型列表** | 暴露给 `/v1/models` 的清单；`auto` / `manual` / `hybrid` 三种维护模式 |
+| **计费模式** | `token`：按模型 token 单价 × 账号计费倍率；`per_request`：每个成功请求固定扣组级 USD 价格 |
 
 ### 推荐上手流程
 
 1. **准备上游**
    - 方式 A：在监控里已有 NewAPI/Sub2API 渠道，并知道要用的源分组。
    - 方式 B：在网关页「直连渠道」新建 Provider（填 base URL、密钥、协议与默认计费倍率）。
+   - 注意：「上游动态同步」创建的目标 Sub2API 托管账号不会自动写入网关路由；网关要调用哪个站点，仍需在本组「渠道路由」中绑定对应的 Monitor 路由，或把目标 Sub2API 作为 Provider 添加。
 2. **创建网关组**
-   设置排序方向（倍率升/降）、是否扫描后重排、重试与顺延、可选首字超时、组级 UA。
+   设置排序方向（倍率升/降）、是否扫描后重排、重试与顺延、可选首字超时、组级 UA；在「下游扣费方式」选择 Token 或按请求并填写 USD/次价格。
 3. **添加路由**
    选 monitor 或 provider；配置权重、倍率换算、`upstream_protocol`、UA 模式；保存后可点「确保上游密钥」（仅 monitor 路由）。
-4. **模型**
-   配置组/路由映射；用「预览 / 同步 / 探测」维护模型列表。
+4. **模型与价格**
+   用「预览 / 同步」自动获取上游模型，再按需在组或路由中配置 A→B 映射；Token 模式到「价格覆盖」确认系统默认价或填写自定义 `$/MTok`，按请求模式无需填写模型单价。
 5. **创建网关密钥**
    把明文 `sk-...` 交给客户端（只显示一次，之后需用「揭示」）。
 6. **客户端**
@@ -856,11 +879,12 @@ x-api-key: sk-...
 - 密钥须为 **active**，所属组须为 **active**。
 - 若配置了 IP 白名单，请求 IP 必须命中白名单；若配置了黑名单，命中则拒绝。
 - 若设置了额度 `quota > 0`，则 `quota_used >= quota` 时拒绝。
+- Token 模式扣费为 `tokens × 模型单价 × 账号计费倍率`；按请求模式每个最终成功的客户端请求扣一次组级 `per_request_price`（USD），失败尝试不会扣费。
 - 鉴权失败时按客户端协议返回错误体（OpenAI / Anthropic 形态）。
 
 ### 公开端点（无需后台登录）
 
-下列路径由网关注册，**使用网关密钥**访问（与管理后台 `/api/*` 分离）：
+下列路径由网关注册，与管理后台 `/api/*` 分离。除明确标为匿名的状态页外，数据面请求均使用网关密钥访问：
 
 | 类别 | 路径 |
 |------|------|
@@ -870,9 +894,32 @@ x-api-key: sk-...
 | Responses | `POST /v1/responses`、`POST /v1/responses/*`；别名 `/responses`、`/backend-api/codex/responses` |
 | Anthropic | `POST /v1/messages`、`POST /v1/messages/count_tokens`；Antigravity 前缀同 Messages |
 | 透传 | embeddings / images / videos / alpha 等：改 model 后按上游 path 转发，不做 chat↔messages 转换 |
-| 用量 | `GET /v1/usage`（依赖网关密钥） |
+| 用量 | `GET /v1/usage`（依赖网关密钥；返回脱敏摘要） |
+| 匿名状态 | `GET /v1/status`（需开启 `gateway.publicPortalEnabled`） |
+| 持有者会话 | `POST` / `DELETE /v1/portal/session`（Key 仅放 `Authorization` 或 `X-API-Key` 请求头） |
+| 持有者查询 | `GET /v1/portal/account`（短期 HttpOnly 会话或 Key 请求头） |
+| 持有者模型测试 | `GET /v1/portal/models`（短期 HttpOnly 会话或 Key 请求头；读取已保存的分组目录，不发起上游探测） |
 
 流式：请求体 `stream: true`（或等价字段）时走 SSE；Chat 流式会尽量强制 `stream_options.include_usage` 以便末帧统计 usage。
+
+### 对外只读门户
+
+启用 `gateway.publicPortalEnabled=true` 后，前端提供两个无需后台登录的页面：
+
+- `/status`：匿名模型状态页，仅展示 `gateway.publicModels` 白名单中的模型、四态（可用/降级/不可用/待确认）、延迟区间与最近观测时间。
+- `/portal`：API Key 持有者输入自己的 Key 后，服务端签发 8 小时 HttpOnly 只读会话；可查看当前汇率下的积分余额、累计消耗、按模型汇总和最近 50 条脱敏记录。
+- 门户中的“测试获取模型”调用 `GET /v1/portal/models`，返回当前 Key 所属分组已保存目录的 OpenAI `list` 格式；不会因为点击测试而主动探测上游 `/v1/models`。
+
+门户页面不会把 Key 放入 URL、浏览器历史或 localStorage。程序化查询可直接调用：
+
+```bash
+curl -s https://gateway.example.com/v1/portal/account \
+  -H 'Authorization: Bearer YOUR_API_KEY'
+```
+
+`/v1/portal/account` 和兼容的 `/v1/usage` 都只返回安全 DTO：不包含上游 URL、渠道/Provider、路由、IP、User-Agent、请求内容或上游错误正文。被管理员停用或所属组失效的 Key 会立即失去门户访问权限；**额度用尽但仍 active 的 Key 可以查询余额为 0**。
+
+为避免把“积分”误认为独立储值系统，第一版只用它作为 USD 配额的展示单位：`1 USD = pointsPerUSD`。管理员修改比例时，历史消耗和当前余额的积分显示会一同变化。
 
 ### 请求处理流程（简述）
 
@@ -1056,6 +1103,13 @@ curl -sN http://127.0.0.1:8080/v1/responses \
 | `usageErrorMsgRunes` | 500 | 用量错误摘要字符上限 |
 | `usageErrorHeaderValueRunes` | 8192 | 单条错误响应头值截断 |
 | `usageErrorHeadersJSONBytes` | 65536 | 错误响应头 JSON 总上限 |
+| `streamKeepaliveSeconds` | 15 | 流已提交后向下游发送 SSE 保活帧的间隔 |
+| `streamIdleTimeoutSeconds` | 120 | 上游 SSE 在最后一条有效事件后的最大空闲时长 |
+| `streamMaxLineBytes` | 8388608 | 上游单条 SSE 行的最大字节数 |
+| `publicPortalEnabled` | false | 启用 `/status`、`/portal` 与门户 API；要求 `auth.enabled=true` |
+| `publicModels` | `[]` | 匿名状态页公开模型白名单 |
+| `publicBaseURL` | `""` | 展示给 API Key 持有者的可选公网 API Base URL |
+| `pointsPerUSD` | 10000 | 对外积分展示比例（1 USD = N 积分，不改真实 USD 扣费） |
 
 注意：`upstream.timeoutSeconds` 主要影响**监控侧**访问上游站点（登录、同步等）；网关转发超时看 `gateway.forwardTimeoutSeconds`。两者不要混用。
 
@@ -1360,7 +1414,7 @@ data: {“event”:”progress”,”message”:”...”,”step”:1,”total�
 默认调度：
 
 - 余额同步：每 15 分钟。
-- 倍率同步：每 30 分钟。
+- 倍率同步：每 10 分钟。
 - Sub2API 上游同步：倍率同步完成后自动应用已启用的同步分组。
 - 订阅用量检查：随余额同步执行，对启用订阅的 Sub2API 渠道自动采集用量并触发低余量/到期告警。
 - 验证码余额刷新：随调度自动刷新，也可手动刷新。
@@ -1372,6 +1426,7 @@ data: {“event”:”progress”,”message”:”...”,”step”:1,”total�
 - 上游同步日志跟随监控日志保留天数清理。
 - 余额快照保留 90 天。
 - 通知日志保留 90 天。
+- 网关用量日志保留 30 天（`gatewayUsageLogsDays`，每次转发尝试一行，0 表示不清理）。
 - 上游公告按”公告保留天数”清理，0 表示不清理。
 - 倍率变化日志默认不清理。
 

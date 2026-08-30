@@ -1,13 +1,17 @@
 package api
 
 import (
+	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/bejix/upstream-ops/backend/captcha"
 	"github.com/bejix/upstream-ops/backend/config"
 	"github.com/bejix/upstream-ops/backend/storage"
 	"github.com/gin-gonic/gin"
 )
+
+var errAPIKeyRequired = errors.New("商业打码平台必须填写 API Key")
 
 func registerCaptchas(g *gin.RouterGroup, d *Deps) {
 	gp := g.Group("/captcha-configs")
@@ -50,6 +54,11 @@ func createCaptcha(c *gin.Context, d *Deps) {
 	var in captchaInput
 	if err := c.ShouldBindJSON(&in); err != nil {
 		fail(c, http.StatusBadRequest, err)
+		return
+	}
+	// 自建 CloakBrowser 不需要商业 API Key；其它平台新建时仍要求填写。
+	if in.Type != storage.CaptchaCloakBrowser && strings.TrimSpace(in.APIKey) == "" {
+		fail(c, http.StatusBadRequest, errAPIKeyRequired)
 		return
 	}
 	key, err := d.Cipher.Encrypt(in.APIKey)

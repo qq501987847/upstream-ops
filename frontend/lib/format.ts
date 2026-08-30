@@ -1,5 +1,5 @@
 /**
- * 各种小格式化工具：相对时间、金额、倍率箭头等。
+ * 各种小格式化工具：相对时间、金额、倍率等。
  */
 
 const RELATIVE_THRESHOLDS: Array<{ limit: number; unit: string; divisor: number }> = [
@@ -80,22 +80,6 @@ export function formatTokens(n?: number | null): string {
   return String(tokens)
 }
 
-/**
- * 大数字紧凑格式（对齐 sub2api formatCompactNumber）：K / M / B
- */
-export function formatCompactNumber(
-  n?: number | null,
-  options?: { allowBillions?: boolean },
-): string {
-  if (n == null || !Number.isFinite(n)) return "0"
-  const abs = Math.abs(n)
-  const allowBillions = options?.allowBillions !== false
-  if (allowBillions && abs >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(1)}B`
-  if (abs >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`
-  if (abs >= 1_000) return `${(n / 1_000).toFixed(1)}K`
-  return String(Math.round(n))
-}
-
 /** 货币格式：$1,234.56。 */
 export function money(value: number | null | undefined, opts?: { precise?: boolean }) {
   if (value == null || !Number.isFinite(value)) return "—"
@@ -124,9 +108,18 @@ export function formatRatio(value: number | null | undefined) {
   })
 }
 
-/** 把倍率渲染成"1.20 → 1.50"。 */
-export function ratioArrow(from: number | null | undefined, to: number) {
-  return `${formatRatio(from)} → ${formatRatio(to)}`
+/**
+ * ratioTone 按倍率给 chip 上色，渠道卡片 / 分组倍率面板 / 分组页共用同一套规则：
+ *   <= 0.8 折扣 → 绿
+ *   0.8 ~ 1.2 正常 → 默认
+ *   > 1.2 加价 → 橙
+ *   > 2   高溢价 → 红
+ */
+export function ratioTone(r: number): string {
+  if (r <= 0.8) return "bg-success/10 text-success ring-success/20"
+  if (r > 2) return "bg-danger/10 text-danger ring-danger/20"
+  if (r > 1.2) return "bg-warning/10 text-warning ring-warning/20"
+  return "bg-muted text-foreground ring-border"
 }
 
 /** 计算变化方向 / 百分比文案，比如 "+25.0%"。 */

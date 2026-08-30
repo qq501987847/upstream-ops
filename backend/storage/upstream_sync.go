@@ -15,6 +15,7 @@ type UpstreamSyncGroups struct{ db *gorm.DB }
 type UpstreamSyncAccounts struct{ db *gorm.DB }
 type UpstreamSyncManagedAccounts struct{ db *gorm.DB }
 type UpstreamSyncLogs struct{ db *gorm.DB }
+type UpstreamSyncHealth struct{ db *gorm.DB }
 
 func NewUpstreamSyncTargets(db *gorm.DB) *UpstreamSyncTargets { return &UpstreamSyncTargets{db: db} }
 func NewUpstreamSyncTargetGroups(db *gorm.DB) *UpstreamSyncTargetGroups {
@@ -27,7 +28,8 @@ func NewUpstreamSyncAccounts(db *gorm.DB) *UpstreamSyncAccounts {
 func NewUpstreamSyncManagedAccounts(db *gorm.DB) *UpstreamSyncManagedAccounts {
 	return &UpstreamSyncManagedAccounts{db: db}
 }
-func NewUpstreamSyncLogs(db *gorm.DB) *UpstreamSyncLogs { return &UpstreamSyncLogs{db: db} }
+func NewUpstreamSyncLogs(db *gorm.DB) *UpstreamSyncLogs     { return &UpstreamSyncLogs{db: db} }
+func NewUpstreamSyncHealth(db *gorm.DB) *UpstreamSyncHealth { return &UpstreamSyncHealth{db: db} }
 
 func (r *UpstreamSyncTargets) List() ([]UpstreamSyncTarget, error) {
 	var list []UpstreamSyncTarget
@@ -54,6 +56,12 @@ func (r *UpstreamSyncTargets) Delete(id uint) error {
 			return err
 		}
 		if len(syncGroupIDs) > 0 {
+			if err := tx.Where("sync_group_id IN ?", syncGroupIDs).Delete(&UpstreamSyncHealthLog{}).Error; err != nil {
+				return err
+			}
+			if err := tx.Where("sync_group_id IN ?", syncGroupIDs).Delete(&UpstreamSyncAccountHealth{}).Error; err != nil {
+				return err
+			}
 			if err := tx.Where("sync_group_id IN ?", syncGroupIDs).Delete(&UpstreamSyncAccount{}).Error; err != nil {
 				return err
 			}
@@ -172,8 +180,24 @@ func (r *UpstreamSyncGroups) FindByName(name string) (*UpstreamSyncGroup, error)
 
 func (r *UpstreamSyncGroups) Create(item *UpstreamSyncGroup) error { return r.db.Create(item).Error }
 func (r *UpstreamSyncGroups) Update(item *UpstreamSyncGroup) error { return r.db.Save(item).Error }
+func (r *UpstreamSyncGroups) SetEnabled(id uint, enabled bool) error {
+	result := r.db.Model(&UpstreamSyncGroup{}).Where("id = ?", id).Update("enabled", enabled)
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected == 0 {
+		return gorm.ErrRecordNotFound
+	}
+	return nil
+}
 func (r *UpstreamSyncGroups) Delete(id uint) error {
 	return r.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("sync_group_id = ?", id).Delete(&UpstreamSyncHealthLog{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("sync_group_id = ?", id).Delete(&UpstreamSyncAccountHealth{}).Error; err != nil {
+			return err
+		}
 		if err := tx.Where("sync_group_id = ?", id).Delete(&UpstreamSyncManagedAccount{}).Error; err != nil {
 			return err
 		}
@@ -189,6 +213,21 @@ func (r *UpstreamSyncGroups) UpdateStatus(id uint, status, errText string, at *t
 		"apply_status":    status,
 		"apply_error":     errText,
 		"last_applied_at": at,
+	}).Error
+}
+
+func (r *UpstreamSyncGroups) UpdateRateScanDesiredHash(id uint, hash string) error {
+	return r.db.Model(&UpstreamSyncGroup{}).Where("id = ?", id).Update("rate_scan_desired_hash", strings.TrimSpace(hash)).Error
+}
+
+func (r *UpstreamSyncGroups) UpdateRateAdjustmentState(id uint, baselineJSON string, active bool, changedAt *time.Time) error {
+	if strings.TrimSpace(baselineJSON) == "" {
+		baselineJSON = "{}"
+	}
+	return r.db.Model(&UpstreamSyncGroup{}).Where("id = ?", id).Updates(map[string]any{
+		"target_group_rate_baseline_json":     baselineJSON,
+		"target_group_rate_adjustment_active": active,
+		"target_group_rate_last_changed_at":   changedAt,
 	}).Error
 }
 
@@ -223,6 +262,24 @@ func (r *UpstreamSyncAccounts) ListBySyncGroupID(syncGroupID uint) ([]UpstreamSy
 	return list, nil
 }
 
+// ListBySyncGroupIDs 一次取回多个同步分组的账号，键为分组 ID，供分组列表批量查询，
+// 避免逐组 ListBySyncGroupID 的 N+1 查询。组内顺序与 ListBySyncGroupID 一致（position ASC, id ASC）。
+// 没有账号的分组不会出现在返回的 map 中。
+func (r *UpstreamSyncAccounts) ListBySyncGroupIDs(syncGroupIDs []uint) (map[uint][]UpstreamSyncAccount, error) {
+	out := make(map[uint][]UpstreamSyncAccount, len(syncGroupIDs))
+	if len(syncGroupIDs) == 0 {
+		return out, nil
+	}
+	var list []UpstreamSyncAccount
+	if err := r.db.Where("sync_group_id IN ?", syncGroupIDs).Order("position ASC, id ASC").Find(&list).Error; err != nil {
+		return nil, err
+	}
+	for _, item := range list {
+		out[item.SyncGroupID] = append(out[item.SyncGroupID], item)
+	}
+	return out, nil
+}
+
 func (r *UpstreamSyncAccounts) SaveForGroup(syncGroupID uint, list []UpstreamSyncAccount) error {
 	return r.db.Transaction(func(tx *gorm.DB) error {
 		keep := make([]uint, 0, len(list))
@@ -241,36 +298,62 @@ func (r *UpstreamSyncAccounts) SaveForGroup(syncGroupID uint, list []UpstreamSyn
 			if strings.TrimSpace(list[i].RateConvertMode) != "custom" && list[i].RateConvertValue == 0 {
 				list[i].RateConvertValue = 1
 			}
+			if list[i].SchedulingPolicy != UpstreamSyncSchedulingPaused {
+				list[i].SchedulingPolicy = UpstreamSyncSchedulingAuto
+			}
+			if list[i].HealthCheckMode != UpstreamSyncHealthCheckDisabled {
+				list[i].HealthCheckMode = UpstreamSyncHealthCheckInherit
+			}
 			list[i].SourceGroupName = strings.TrimSpace(list[i].SourceGroupName)
 			list[i].TestModel = strings.TrimSpace(list[i].TestModel)
+			list[i].HealthTestModel = strings.TrimSpace(list[i].HealthTestModel)
+			if strings.TrimSpace(list[i].ModelWhitelistJSON) == "" {
+				list[i].ModelWhitelistJSON = "[]"
+			}
 			if list[i].ID == 0 {
 				if err := tx.Create(&list[i]).Error; err != nil {
 					return err
 				}
 			} else {
 				if err := tx.Model(&UpstreamSyncAccount{}).Where("id = ?", list[i].ID).Updates(map[string]any{
-					"sync_group_id":      list[i].SyncGroupID,
-					"position":           list[i].Position,
-					"source_channel_id":  list[i].SourceChannelID,
-					"source_group_id":    list[i].SourceGroupID,
-					"source_group_name":  list[i].SourceGroupName,
-					"proxy_id":           list[i].ProxyID,
-					"concurrency":        list[i].Concurrency,
-					"weight":             list[i].Weight,
-					"rate_convert_mode":  list[i].RateConvertMode,
-					"rate_convert_value": list[i].RateConvertValue,
-					"enabled":            list[i].Enabled,
-					"test_enabled":       list[i].TestEnabled,
-					"test_model":         list[i].TestModel,
+					"sync_group_id":        list[i].SyncGroupID,
+					"position":             list[i].Position,
+					"source_channel_id":    list[i].SourceChannelID,
+					"source_group_id":      list[i].SourceGroupID,
+					"source_group_name":    list[i].SourceGroupName,
+					"proxy_id":             list[i].ProxyID,
+					"concurrency":          list[i].Concurrency,
+					"weight":               list[i].Weight,
+					"rate_convert_mode":    list[i].RateConvertMode,
+					"rate_convert_value":   list[i].RateConvertValue,
+					"enabled":              list[i].Enabled,
+					"scheduling_policy":    list[i].SchedulingPolicy,
+					"test_enabled":         list[i].TestEnabled,
+					"test_model":           list[i].TestModel,
+					"health_check_mode":    list[i].HealthCheckMode,
+					"health_test_model":    list[i].HealthTestModel,
+					"model_whitelist_json": list[i].ModelWhitelistJSON,
 				}).Error; err != nil {
 					return err
 				}
 			}
 			keep = append(keep, list[i].ID)
 		}
-		q := tx.Where("sync_group_id = ?", syncGroupID)
+		q := tx.Model(&UpstreamSyncAccount{}).Where("sync_group_id = ?", syncGroupID)
 		if len(keep) > 0 {
 			q = q.Where("id NOT IN ?", keep)
+		}
+		var removedIDs []uint
+		if err := q.Pluck("id", &removedIDs).Error; err != nil {
+			return err
+		}
+		if len(removedIDs) > 0 {
+			if err := tx.Where("sync_account_id IN ?", removedIDs).Delete(&UpstreamSyncHealthLog{}).Error; err != nil {
+				return err
+			}
+			if err := tx.Where("sync_account_id IN ?", removedIDs).Delete(&UpstreamSyncAccountHealth{}).Error; err != nil {
+				return err
+			}
 		}
 		if err := q.Delete(&UpstreamSyncAccount{}).Error; err != nil {
 			return err
@@ -280,7 +363,21 @@ func (r *UpstreamSyncAccounts) SaveForGroup(syncGroupID uint, list []UpstreamSyn
 }
 
 func (r *UpstreamSyncAccounts) DeleteBySyncGroupID(syncGroupID uint) error {
-	return r.db.Where("sync_group_id = ?", syncGroupID).Delete(&UpstreamSyncAccount{}).Error
+	return r.db.Transaction(func(tx *gorm.DB) error {
+		var ids []uint
+		if err := tx.Model(&UpstreamSyncAccount{}).Where("sync_group_id = ?", syncGroupID).Pluck("id", &ids).Error; err != nil {
+			return err
+		}
+		if len(ids) > 0 {
+			if err := tx.Where("sync_account_id IN ?", ids).Delete(&UpstreamSyncHealthLog{}).Error; err != nil {
+				return err
+			}
+			if err := tx.Where("sync_account_id IN ?", ids).Delete(&UpstreamSyncAccountHealth{}).Error; err != nil {
+				return err
+			}
+		}
+		return tx.Where("sync_group_id = ?", syncGroupID).Delete(&UpstreamSyncAccount{}).Error
+	})
 }
 
 func (r *UpstreamSyncManagedAccounts) FindByAccountID(accountID uint) (*UpstreamSyncManagedAccount, error) {
@@ -297,15 +394,38 @@ func (r *UpstreamSyncManagedAccounts) Upsert(item *UpstreamSyncManagedAccount) e
 		Columns: []clause.Column{{Name: "sync_account_id"}},
 		DoUpdates: clause.AssignmentColumns([]string{
 			"sync_group_id",
+			"source_channel_id",
 			"source_api_key_id",
 			"source_api_key_name",
 			"target_account_id",
 			"target_account_name",
 			"target_group_ids_json",
+			"applied_model_whitelist_json",
 			"last_applied_at",
 			"updated_at",
 		}),
 	}).Create(item).Error
+}
+
+// BackfillSourceChannelIDs 为旧版本留下的映射补齐来源渠道。同步账号可能随后被
+// 用户从配置中移除；先写入该信息，后续 Apply 才能在账号行消失后安全回收源 Key。
+func (r *UpstreamSyncManagedAccounts) BackfillSourceChannelIDs(accounts []UpstreamSyncAccount) error {
+	if len(accounts) == 0 {
+		return nil
+	}
+	return r.db.Transaction(func(tx *gorm.DB) error {
+		for _, account := range accounts {
+			if account.ID == 0 || account.SourceChannelID == 0 {
+				continue
+			}
+			if err := tx.Model(&UpstreamSyncManagedAccount{}).
+				Where("sync_account_id = ? AND source_channel_id = ?", account.ID, 0).
+				Update("source_channel_id", account.SourceChannelID).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 func (r *UpstreamSyncManagedAccounts) DeleteBySyncGroupID(syncGroupID uint) error {
@@ -396,6 +516,80 @@ func (r *UpstreamSyncLogs) ListPageBySyncGroupID(syncGroupID uint, page, pageSiz
 		return nil, 0, err
 	}
 	return list, total, nil
+}
+
+// ListStatesBySyncAccountIDs 批量读取账号当前健康状态，供同步分组列表避免 N+1 查询。
+func (r *UpstreamSyncHealth) ListStatesBySyncAccountIDs(ids []uint) (map[uint]UpstreamSyncAccountHealth, error) {
+	out := make(map[uint]UpstreamSyncAccountHealth, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	var list []UpstreamSyncAccountHealth
+	if err := r.db.Where("sync_account_id IN ?", ids).Find(&list).Error; err != nil {
+		return nil, err
+	}
+	for _, item := range list {
+		out[item.SyncAccountID] = item
+	}
+	return out, nil
+}
+
+func (r *UpstreamSyncHealth) FindStateBySyncAccountID(syncAccountID uint) (*UpstreamSyncAccountHealth, error) {
+	var item UpstreamSyncAccountHealth
+	if err := r.db.First(&item, "sync_account_id = ?", syncAccountID).Error; err != nil {
+		return nil, err
+	}
+	return &item, nil
+}
+
+func (r *UpstreamSyncHealth) UpsertState(item *UpstreamSyncAccountHealth) error {
+	if item == nil || item.SyncAccountID == 0 {
+		return nil
+	}
+	item.UpdatedAt = time.Now()
+	return r.db.Clauses(clause.OnConflict{
+		Columns: []clause.Column{{Name: "sync_account_id"}},
+		DoUpdates: clause.AssignmentColumns([]string{
+			"sync_group_id",
+			"status",
+			"paused",
+			"failure_streak",
+			"success_streak",
+			"last_checked_at",
+			"last_healthy_at",
+			"last_model",
+			"last_first_token_latency_ms",
+			"last_total_latency_ms",
+			"last_check_source",
+			"last_upstream_monitor_name",
+			"last_upstream_checked_at",
+			"last_error",
+			"scheduling_pending",
+			"last_scheduling_error",
+			"updated_at",
+		}),
+	}).Create(item).Error
+}
+
+func (r *UpstreamSyncHealth) AppendLog(item *UpstreamSyncHealthLog) error {
+	if item == nil {
+		return nil
+	}
+	if item.StartedAt.IsZero() {
+		item.StartedAt = time.Now()
+	}
+	if item.FinishedAt.IsZero() {
+		item.FinishedAt = time.Now()
+	}
+	if item.CreatedAt.IsZero() {
+		item.CreatedAt = item.FinishedAt
+	}
+	return r.db.Create(item).Error
+}
+
+func (r *UpstreamSyncHealth) DeleteLogsBefore(cutoff time.Time) (int64, error) {
+	res := r.db.Where("started_at < ?", cutoff).Delete(&UpstreamSyncHealthLog{})
+	return res.RowsAffected, res.Error
 }
 
 func parseUintArray(raw string) ([]uint, error) {

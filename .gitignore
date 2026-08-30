@@ -68,3 +68,7 @@ cmd/seed-demo/
 frontend/tsconfig.tsbuildinfo
 
 docs/md
+
+# 本地调试产物
+.playwright-mcp/
+NUL

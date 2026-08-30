@@ -3,6 +3,7 @@ package config
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -86,8 +87,10 @@ type AuthConfig struct {
 }
 
 type SchedulerConfig struct {
-	BalanceCron string          `mapstructure:"balanceCron" yaml:"balanceCron" json:"balanceCron"`
-	RateCron    string          `mapstructure:"rateCron" yaml:"rateCron" json:"rateCron"`
+	BalanceCron string `mapstructure:"balanceCron" yaml:"balanceCron" json:"balanceCron"`
+	RateCron    string `mapstructure:"rateCron" yaml:"rateCron" json:"rateCron"`
+	// HealthCron 控制已开启健康保护的同步账号探测频率；留空则关闭定时探测。
+	HealthCron  string          `mapstructure:"healthCron" yaml:"healthCron" json:"healthCron"`
 	Concurrency int             `mapstructure:"concurrency" yaml:"concurrency" json:"concurrency"`
 	Retention   RetentionConfig `mapstructure:"retention" yaml:"retention" json:"retention"`
 }
@@ -102,6 +105,7 @@ type RetentionConfig struct {
 	BalanceSnapshotsDays int    `mapstructure:"balanceSnapshotsDays" yaml:"balanceSnapshotsDays" json:"balanceSnapshotsDays"`
 	NotificationLogsDays int    `mapstructure:"notificationLogsDays" yaml:"notificationLogsDays" json:"notificationLogsDays"`
 	AnnouncementsDays    int    `mapstructure:"announcementsDays" yaml:"announcementsDays" json:"announcementsDays"`
+	GatewayUsageLogsDays int    `mapstructure:"gatewayUsageLogsDays" yaml:"gatewayUsageLogsDays" json:"gatewayUsageLogsDays"`
 }
 
 // NotificationsConfig 通知去抖策略。所有字段都是"少烦我"取向，默认不丢消息只合并。
@@ -151,6 +155,13 @@ const (
 	DefaultGatewayUsageErrorMsgRunes         = 500
 	DefaultGatewayUsageErrorHeaderValueRunes = 8 * 1024
 	DefaultGatewayUsageErrorHeadersJSONBytes = 64 * 1024
+	// 流式网关硬化默认值：已提交流保活、上游有效数据空闲超时、SSE 单行上限。
+	DefaultGatewayStreamKeepaliveSeconds   = 15
+	DefaultGatewayStreamIdleTimeoutSeconds = 120
+	DefaultGatewayStreamMaxLineBytes       = 8 << 20
+	// DefaultGatewayPointsPerUSD 是对外只读门户展示用的积分折算比例。
+	// 网关真实配额仍以 USD 保存；积分只是一层可由管理员调整的展示单位。
+	DefaultGatewayPointsPerUSD = 10_000
 )
 
 type UpstreamConfig struct {
@@ -186,6 +197,21 @@ type GatewayConfig struct {
 	UsageErrorMsgRunes         int `mapstructure:"usageErrorMsgRunes" yaml:"usageErrorMsgRunes" json:"usageErrorMsgRunes"`
 	UsageErrorHeaderValueRunes int `mapstructure:"usageErrorHeaderValueRunes" yaml:"usageErrorHeaderValueRunes" json:"usageErrorHeaderValueRunes"`
 	UsageErrorHeadersJSONBytes int `mapstructure:"usageErrorHeadersJSONBytes" yaml:"usageErrorHeadersJSONBytes" json:"usageErrorHeadersJSONBytes"`
+	// StreamKeepaliveSeconds 已提交 SSE 流的下游保活间隔（秒）。
+	StreamKeepaliveSeconds int `mapstructure:"streamKeepaliveSeconds" yaml:"streamKeepaliveSeconds" json:"streamKeepaliveSeconds"`
+	// StreamIdleTimeoutSeconds 上游 SSE 收到有效数据后的最大空闲时长（秒）。
+	StreamIdleTimeoutSeconds int `mapstructure:"streamIdleTimeoutSeconds" yaml:"streamIdleTimeoutSeconds" json:"streamIdleTimeoutSeconds"`
+	// StreamMaxLineBytes 上游单条 SSE 行最大字节数。
+	StreamMaxLineBytes int `mapstructure:"streamMaxLineBytes" yaml:"streamMaxLineBytes" json:"streamMaxLineBytes"`
+	// PublicPortalEnabled 打开对外只读门户。开启时必须同时启用管理员鉴权，
+	// 否则 /api/* 管理面会在公网裸露，启动与 Apply 都会拒绝该组合。
+	PublicPortalEnabled bool `mapstructure:"publicPortalEnabled" yaml:"publicPortalEnabled" json:"publicPortalEnabled"`
+	// PublicModels 是允许匿名状态页展示的网关模型白名单；空数组即不公开模型。
+	PublicModels []string `mapstructure:"publicModels" yaml:"publicModels" json:"publicModels"`
+	// PublicBaseURL 是展示给 API Key 持有者的公开调用地址。为空时门户提示管理员设置。
+	PublicBaseURL string `mapstructure:"publicBaseURL" yaml:"publicBaseURL" json:"publicBaseURL"`
+	// PointsPerUSD 是展示折算比例：1 USD = N 积分。不是独立的储值账本。
+	PointsPerUSD float64 `mapstructure:"pointsPerUSD" yaml:"pointsPerUSD" json:"pointsPerUSD"`
 }
 
 func (g GatewayConfig) WithDefaults() GatewayConfig {
@@ -219,7 +245,51 @@ func (g GatewayConfig) WithDefaults() GatewayConfig {
 	if g.UsageErrorHeadersJSONBytes <= 0 {
 		g.UsageErrorHeadersJSONBytes = DefaultGatewayUsageErrorHeadersJSONBytes
 	}
+	if g.StreamKeepaliveSeconds <= 0 {
+		g.StreamKeepaliveSeconds = DefaultGatewayStreamKeepaliveSeconds
+	}
+	if g.StreamIdleTimeoutSeconds <= 0 {
+		g.StreamIdleTimeoutSeconds = DefaultGatewayStreamIdleTimeoutSeconds
+	}
+	if g.StreamMaxLineBytes <= 0 {
+		g.StreamMaxLineBytes = DefaultGatewayStreamMaxLineBytes
+	}
+	if g.PointsPerUSD <= 0 {
+		g.PointsPerUSD = DefaultGatewayPointsPerUSD
+	}
+	// 配置文件和管理端输入都可能携带空白或重复模型名；统一在边界处归一，
+	// 公开状态页绝不因为配置格式问题暴露空项。
+	seenModels := make(map[string]struct{}, len(g.PublicModels))
+	models := make([]string, 0, len(g.PublicModels))
+	for _, model := range g.PublicModels {
+		model = strings.TrimSpace(model)
+		if model == "" {
+			continue
+		}
+		if _, seen := seenModels[model]; seen {
+			continue
+		}
+		seenModels[model] = struct{}{}
+		models = append(models, model)
+	}
+	g.PublicModels = models
+	g.PublicBaseURL = strings.TrimRight(strings.TrimSpace(g.PublicBaseURL), "/")
 	return g
+}
+
+// ValidatePublicPortal 校验公开门户与管理鉴权的硬安全边界。
+// 公开状态/API Key 自助查询可以匿名或按 Key 访问，但管理面绝不能同时处于无鉴权状态。
+func (c Config) ValidatePublicPortal() error {
+	if c.Gateway.PublicPortalEnabled && !c.Auth.Enabled {
+		return fmt.Errorf("gateway.publicPortalEnabled requires auth.enabled=true")
+	}
+	if baseURL := c.Gateway.WithDefaults().PublicBaseURL; baseURL != "" {
+		parsed, err := url.Parse(baseURL)
+		if err != nil || parsed.Host == "" || (!strings.EqualFold(parsed.Scheme, "http") && !strings.EqualFold(parsed.Scheme, "https")) || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+			return fmt.Errorf("gateway.publicBaseURL must be an absolute http(s) URL without credentials, query, or fragment")
+		}
+	}
+	return nil
 }
 
 func (g GatewayConfig) TempPause() time.Duration {
@@ -235,6 +305,20 @@ func (g GatewayConfig) ForwardTimeout() time.Duration {
 func (g GatewayConfig) ModelsCacheTTL() time.Duration {
 	g = g.WithDefaults()
 	return time.Duration(g.ModelsCacheTTLSeconds) * time.Second
+}
+
+func (g GatewayConfig) StreamKeepalive() time.Duration {
+	g = g.WithDefaults()
+	return time.Duration(g.StreamKeepaliveSeconds) * time.Second
+}
+
+func (g GatewayConfig) StreamIdleTimeout() time.Duration {
+	g = g.WithDefaults()
+	return time.Duration(g.StreamIdleTimeoutSeconds) * time.Second
+}
+
+func (g GatewayConfig) StreamMaxLineSize() int {
+	return g.WithDefaults().StreamMaxLineBytes
 }
 
 type LogConfig struct {
@@ -371,7 +455,7 @@ func configSearchPaths() []string {
 }
 
 func setDefaults(v *viper.Viper) {
-	v.SetDefault("app.title", "UpstreamOps")
+	v.SetDefault("app.title", "中转上游监控")
 	v.SetDefault("app.notificationPrefix", "[AI 聚合监控] ")
 
 	v.SetDefault("server.port", 8418)
@@ -386,20 +470,29 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("database.maxOpenConns", 20)
 	v.SetDefault("database.maxIdleConns", 5)
 
-	// CLAUDE.md 默认建议：余额 15 分钟，倍率 30 分钟。
+	// 默认：余额 15 分钟；倍率 10 分钟（扫描后会自动 Apply 同步分组到 Sub2API，
+	// 间隔过长会导致上游调价后目标账号计费倍率/排序滞后）。
 	v.SetDefault("scheduler.balanceCron", "37 */15 * * * *")
-	v.SetDefault("scheduler.rateCron", "13 */30 * * * *")
+	v.SetDefault("scheduler.rateCron", "13 */10 * * * *")
+	// 每分钟第 23 秒执行，避免和默认余额 / 倍率扫描同时抢占上游连接。
+	v.SetDefault("scheduler.healthCron", "23 * * * * *")
 	v.SetDefault("scheduler.concurrency", 4)
 
 	// 历史清理：每天凌晨 3:17 跑一次（6 字段 cron 含秒），
-	// monitor 30 天 / balance 90 天 / notify 90 天。rate_change_logs 不清理（业务核心数据）。
+	// monitor 30 天 / balance 90 天 / notify 90 天 / 网关用量 30 天。rate_change_logs 不清理（业务核心数据）。
+	// gateway_usage_logs 每次转发尝试写一行，是增长最快的表，默认与 monitor_logs 同为 30 天。
 	v.SetDefault("scheduler.retention.cron", "0 17 3 * * *")
 	v.SetDefault("scheduler.retention.monitorLogsDays", 30)
 	v.SetDefault("scheduler.retention.balanceSnapshotsDays", 90)
 	v.SetDefault("scheduler.retention.notificationLogsDays", 90)
 	v.SetDefault("scheduler.retention.announcementsDays", 90)
+	v.SetDefault("scheduler.retention.gatewayUsageLogsDays", 30)
 
 	v.SetDefault("auth.enabled", false)
+	v.SetDefault("gateway.publicPortalEnabled", false)
+	v.SetDefault("gateway.publicModels", []string{})
+	v.SetDefault("gateway.publicBaseURL", "")
+	v.SetDefault("gateway.pointsPerUSD", DefaultGatewayPointsPerUSD)
 	v.SetDefault("auth.username", "admin")
 	v.SetDefault("auth.sessionTTLHours", 168) // 7 天
 
@@ -432,6 +525,9 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("gateway.usageErrorMsgRunes", DefaultGatewayUsageErrorMsgRunes)
 	v.SetDefault("gateway.usageErrorHeaderValueRunes", DefaultGatewayUsageErrorHeaderValueRunes)
 	v.SetDefault("gateway.usageErrorHeadersJSONBytes", DefaultGatewayUsageErrorHeadersJSONBytes)
+	v.SetDefault("gateway.streamKeepaliveSeconds", DefaultGatewayStreamKeepaliveSeconds)
+	v.SetDefault("gateway.streamIdleTimeoutSeconds", DefaultGatewayStreamIdleTimeoutSeconds)
+	v.SetDefault("gateway.streamMaxLineBytes", DefaultGatewayStreamMaxLineBytes)
 
 	v.SetDefault("log.level", "info")
 	v.SetDefault("log.format", "text")

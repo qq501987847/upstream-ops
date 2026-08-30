@@ -30,6 +30,11 @@ func endpointsPayload() gin.H {
 			// Models / Usage
 			"GET  /v1/models",
 			"GET  /v1/usage",
+			"GET  /v1/status",
+			"POST /v1/portal/session",
+			"DELETE /v1/portal/session",
+			"GET  /v1/portal/account",
+			"GET  /v1/portal/models",
 			// Embeddings / Images / Videos / Alpha
 			"POST /v1/embeddings",
 			"POST /embeddings",
@@ -80,6 +85,13 @@ func registerAllGatewayRoutes(r *gin.Engine, s *Service) {
 	// ---------- /v1 ----------
 	v1 := r.Group("/v1")
 	{
+		// 对外只读门户：状态匿名可读；账户查询需要 API Key 或短期 HttpOnly 会话。
+		v1.GET("/status", s.HandlePublicStatus)
+		v1.POST("/portal/session", s.HandlePortalSession)
+		v1.DELETE("/portal/session", s.HandlePortalSessionLogout)
+		v1.GET("/portal/account", s.HandlePortalAccount)
+		v1.GET("/portal/models", s.HandlePortalModels)
+
 		// Models / Usage
 		v1.GET("/models", s.HandleModels)
 		v1.GET("/usage", s.HandleUsage)

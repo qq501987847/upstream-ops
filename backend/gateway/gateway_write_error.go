@@ -49,7 +49,7 @@ func (svc *Service) estimateTokenCount(body []byte) int {
 	return tok
 }
 
-// HandleUsage GET /v1/usage — 当前密钥近期用量摘要。
+// writeAuthError 将数据面认证失败写成对应客户端协议的错误体。
 func (svc *Service) writeAuthError(c *gin.Context, kind protocolKind, msg string) {
 	svc.writeGatewayError(c, kind, http.StatusUnauthorized, "authentication_error", msg)
 }

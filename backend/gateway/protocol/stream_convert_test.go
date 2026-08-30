@@ -198,6 +198,20 @@ func TestResponsesToAnthropicStream_IncrementalText(t *testing.T) {
 	}
 }
 
+func TestResponsesToAnthropicStream_PreservesPinnedClientModel(t *testing.T) {
+	conv := NewResponsesToAnthropicStream("msg_stream")
+	var out strings.Builder
+	for _, frame := range conv.Feed("response.created", `{"type":"response.created","response":{"id":"resp_1","model":"upstream-model"}}`) {
+		out.Write(frame)
+	}
+	if got := out.String(); !strings.Contains(got, `"model":"msg_stream"`) {
+		t.Fatalf("client model was overwritten by upstream model: %s", got)
+	}
+	if strings.Contains(out.String(), `"model":"upstream-model"`) {
+		t.Fatalf("upstream model leaked into client stream: %s", out.String())
+	}
+}
+
 func TestResponsesToAnthropicStream_IncrementalTool(t *testing.T) {
 	conv := NewResponsesToAnthropicStream("m")
 	var out strings.Builder

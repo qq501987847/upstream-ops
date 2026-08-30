@@ -22,6 +22,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table"
+import { TableStateRow } from "@/components/table-state-row"
 import {
   Dialog,
   DialogContent,
@@ -98,7 +99,6 @@ export function GatewayProvidersPanel() {
 
   useEffect(() => {
     void load(1, "")
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   function openCreate() {
@@ -277,17 +277,11 @@ export function GatewayProvidersPanel() {
               </TableHeader>
               <TableBody>
                 {loading && items.length === 0 ? (
-                  <TableRow>
-                    <TableCell colSpan={8} className="h-24 text-center text-muted-foreground">
-                      <Loader2 className="mx-auto size-4 animate-spin" />
-                    </TableCell>
-                  </TableRow>
+                  <TableStateRow colSpan={8} variant="loading" />
                 ) : items.length === 0 ? (
-                  <TableRow>
-                    <TableCell colSpan={8} className="h-24 text-center text-muted-foreground">
-                      暂无直连渠道，点击右上角「新建」添加
-                    </TableCell>
-                  </TableRow>
+                  <TableStateRow colSpan={8} variant="empty">
+                    暂无直连渠道，点击右上角「新建」添加
+                  </TableStateRow>
                 ) : (
                   items.map((p) => (
                     <TableRow key={p.id}>

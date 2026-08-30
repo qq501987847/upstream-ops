@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 )
 
 func TestAdminClientUsesAPIKeyAndDecodesAccountWrites(t *testing.T) {
@@ -147,6 +148,18 @@ func TestAdminClientUsesAPIKeyAndDecodesAccountWrites(t *testing.T) {
 		if r.Header.Get("x-api-key") != "admin-key" {
 			t.Fatalf("x-api-key = %q", r.Header.Get("x-api-key"))
 		}
+		if r.Method == http.MethodPut {
+			var body AdminGroup
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Fatalf("decode group update: %v", err)
+			}
+			if body.Ratio != 0 || body.RateMultiplier != 0.12 {
+				t.Fatalf("group update ratios = %#v", body)
+			}
+			body.ID = 1
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": body})
+			return
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{}})
 	})
 	srv := httptest.NewServer(mux)
@@ -215,10 +228,97 @@ func TestAdminClientUsesAPIKeyAndDecodesAccountWrites(t *testing.T) {
 	if testResult.Model != "gpt-a" || testResult.ResponseText != "pong" {
 		t.Fatalf("test result = %#v", testResult)
 	}
+	updatedGroup, err := client.UpdateGroup(context.Background(), target, 1, AdminGroup{Name: "g1", Ratio: 0.12})
+	if err != nil {
+		t.Fatalf("UpdateGroup: %v", err)
+	}
+	if updatedGroup.ID != 1 || updatedGroup.Ratio != 0.12 {
+		t.Fatalf("updated group = %#v", updatedGroup)
+	}
 	if err := client.DeleteAccount(context.Background(), target, 8); err != nil {
 		t.Fatalf("DeleteAccount: %v", err)
 	}
 	if err := client.DeleteGroup(context.Background(), target, 1); err != nil {
 		t.Fatalf("DeleteGroup: %v", err)
+	}
+}
+
+func TestUpdateAccountPreservesRateWhenUpstreamBillingSyncOwnsIt(t *testing.T) {
+	requests := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatalf("decode request: %v", err)
+		}
+		if requests == 1 {
+			if body["rate_multiplier"] != float64(0.06) {
+				t.Fatalf("first request rate = %#v", body["rate_multiplier"])
+			}
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(`{"message":"account rate multiplier cannot be changed while upstream billing rate sync is enabled"}`))
+			return
+		}
+		if _, exists := body["rate_multiplier"]; exists {
+			t.Fatalf("fallback request must preserve the remotely managed rate: %#v", body)
+		}
+		body["id"] = 8
+		body["rate_multiplier"] = 0.7
+		_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": body})
+	}))
+	defer srv.Close()
+
+	client := NewAdminClient()
+	account, err := client.UpdateAccount(context.Background(), AdminTarget{BaseURL: srv.URL, APIKey: "admin-key"}, 8, AdminAccount{
+		Name: "updated", RateMultiplier: 0.06,
+	})
+	if err != nil {
+		t.Fatalf("UpdateAccount: %v", err)
+	}
+	if requests != 2 || account.RateMultiplier != 0.7 || account.Name != "updated" {
+		t.Fatalf("requests/account = %d / %#v", requests, account)
+	}
+}
+
+func TestProbeAccountMeasuresFirstContentLatency(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/admin/accounts/8/test" {
+			t.Fatalf("path = %s", r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"type\":\"test_start\",\"model\":\"gpt-test\"}\n\n"))
+		w.(http.Flusher).Flush()
+		time.Sleep(20 * time.Millisecond)
+		_, _ = w.Write([]byte("data: {\"type\":\"content\",\"text\":\"pong\"}\n\n"))
+		w.(http.Flusher).Flush()
+		_, _ = w.Write([]byte("data: {\"type\":\"test_complete\",\"success\":true}\n\n"))
+	}))
+	defer srv.Close()
+
+	result, err := NewAdminClient().ProbeAccount(context.Background(), AdminTarget{BaseURL: srv.URL, APIKey: "admin-key"}, 8, "gpt-test", time.Second)
+	if err != nil {
+		t.Fatalf("ProbeAccount: %v", err)
+	}
+	if result.Model != "gpt-test" || result.FirstContentLatency < 15*time.Millisecond {
+		t.Fatalf("result = %#v, want model and measured first content latency", result)
+	}
+	if result.TotalLatency < result.FirstContentLatency {
+		t.Fatalf("total %s < first content %s", result.TotalLatency, result.FirstContentLatency)
+	}
+}
+
+func TestProbeAccountAppliesFirstContentDeadline(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"type\":\"test_start\",\"model\":\"gpt-test\"}\n\n"))
+		w.(http.Flusher).Flush()
+		time.Sleep(100 * time.Millisecond)
+		_, _ = w.Write([]byte("data: {\"type\":\"content\",\"text\":\"late\"}\n\n"))
+	}))
+	defer srv.Close()
+
+	result, err := NewAdminClient().ProbeAccount(context.Background(), AdminTarget{BaseURL: srv.URL, APIKey: "admin-key"}, 8, "gpt-test", 20*time.Millisecond)
+	if err == nil {
+		t.Fatalf("result = %#v, want first content deadline error", result)
 	}
 }

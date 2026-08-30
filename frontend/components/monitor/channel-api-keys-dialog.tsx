@@ -32,6 +32,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table"
+import { TableStateRow } from "@/components/table-state-row"
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
 import { useConfirm } from "@/components/ui/confirm-dialog"
 import { apiFetch } from "@/lib/api"
@@ -701,18 +702,11 @@ export function ChannelAPIKeysDialog({
                   </TableHeader>
                   <TableBody>
                     {loading ? (
-                      <TableRow>
-                        <TableCell colSpan={7} className="h-28 text-center text-muted-foreground">
-                          <Loader2 className="mx-auto mb-2 size-4 animate-spin" />
-                          加载中…
-                        </TableCell>
-                      </TableRow>
+                      <TableStateRow colSpan={7} variant="loading" />
                     ) : items.length === 0 ? (
-                      <TableRow>
-                        <TableCell colSpan={7} className="h-28 text-center text-muted-foreground">
-                          暂无密钥
-                        </TableCell>
-                      </TableRow>
+                      <TableStateRow colSpan={7} variant="empty">
+                        暂无密钥
+                      </TableStateRow>
                     ) : (
                       items.map((item) => {
                         const displayKey = revealedKeys[item.id] || maskKey(item.key)

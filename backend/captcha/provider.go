@@ -1,4 +1,5 @@
-// Package captcha 提供 Cloudflare Turnstile 打码统一接口与 CapSolver / 2Captcha / AntiCaptcha / YesCaptcha 四种实现。
+// Package captcha 提供 Cloudflare Turnstile 打码统一接口：
+// CapSolver / 2Captcha / AntiCaptcha / YesCaptcha / CloakBrowser（自建 mint）。
 //
 // 后续若要拆为子包，仅需把每种实现迁出，通过 init() 调用 Register 即可。
 package captcha
@@ -19,6 +20,16 @@ import (
 //	SolveTurnstile(siteKey, pageURL) (token, error)
 type Provider interface {
 	SolveTurnstile(ctx context.Context, siteKey, pageURL string) (string, error)
+}
+
+type TencentSolution struct {
+	Ticket  string
+	RandStr string
+}
+
+// TencentProvider 是支持腾讯验证码的可选能力。目前仅 2Captcha 实现。
+type TencentProvider interface {
+	SolveTencent(ctx context.Context, appID, pageURL string) (*TencentSolution, error)
 }
 
 type ProxySetter interface {

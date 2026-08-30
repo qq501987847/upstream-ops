@@ -44,6 +44,7 @@ func registerChannels(g *gin.RouterGroup, d *Deps) {
 	gp.DELETE("/:id/api-keys/:key_id", func(c *gin.Context) { deleteChannelAPIKey(c, d) })
 	gp.POST("/:id/api-keys/:key_id/reveal", func(c *gin.Context) { revealChannelAPIKey(c, d) })
 	gp.POST("/:id/sync", func(c *gin.Context) { syncChannel(c, d) })
+	gp.GET("/rates", func(c *gin.Context) { batchChannelRates(c, d) })
 	gp.GET("/:id/rates", func(c *gin.Context) { channelRates(c, d) })
 	gp.GET("/:id/balance-history", func(c *gin.Context) { balanceHistory(c, d) })
 }
@@ -52,6 +53,7 @@ type channelInput struct {
 	Name                   string                 `json:"name" binding:"required"`
 	Type                   storage.ChannelType    `json:"type" binding:"required"`
 	SiteURL                string                 `json:"site_url" binding:"required"`
+	APIBaseURL             string                 `json:"api_base_url"`
 	Username               string                 `json:"username"`
 	SortOrder              int                    `json:"sort_order"`
 	Password               string                 `json:"password"`
@@ -62,6 +64,7 @@ type channelInput struct {
 	IgnoreAnnouncements    bool                   `json:"ignore_announcements"`
 	SubscriptionEnabled    bool                   `json:"subscription_enabled"`
 	ProxyEnabled           bool                   `json:"proxy_enabled"`
+	TLSInsecureSkipVerify  bool                   `json:"tls_insecure_skip_verify"`
 	CaptchaConfigID        *uint                  `json:"captcha_config_id"`
 	BalanceThreshold       float64                `json:"balance_threshold"`
 	RechargeMultiplier     *float64               `json:"recharge_multiplier"`
@@ -72,6 +75,7 @@ type channelInput struct {
 type channelUpdateInput struct {
 	Name                   *string                 `json:"name"`
 	SiteURL                *string                 `json:"site_url"`
+	APIBaseURL             *string                 `json:"api_base_url"`
 	Username               *string                 `json:"username"`
 	SortOrder              *int                    `json:"sort_order"`
 	Password               *string                 `json:"password"`
@@ -82,6 +86,7 @@ type channelUpdateInput struct {
 	IgnoreAnnouncements    *bool                   `json:"ignore_announcements"`
 	SubscriptionEnabled    *bool                   `json:"subscription_enabled"`
 	ProxyEnabled           *bool                   `json:"proxy_enabled"`
+	TLSInsecureSkipVerify  *bool                   `json:"tls_insecure_skip_verify"`
 	CaptchaConfigID        *uint                   `json:"captcha_config_id"`
 	BalanceThreshold       *float64                `json:"balance_threshold"`
 	RechargeMultiplier     *float64                `json:"recharge_multiplier"`
@@ -157,6 +162,7 @@ func createChannel(c *gin.Context, d *Deps) {
 		Name:                   in.Name,
 		Type:                   in.Type,
 		SiteURL:                in.SiteURL,
+		APIBaseURL:             in.APIBaseURL,
 		Username:               in.Username,
 		SortOrder:              in.SortOrder,
 		Password:               in.Password,
@@ -167,6 +173,7 @@ func createChannel(c *gin.Context, d *Deps) {
 		IgnoreAnnouncements:    in.IgnoreAnnouncements,
 		SubscriptionEnabled:    in.Type == storage.ChannelTypeSub2API && in.SubscriptionEnabled,
 		ProxyEnabled:           in.ProxyEnabled,
+		TLSInsecureSkipVerify:  in.TLSInsecureSkipVerify,
 		CaptchaConfigID:        in.CaptchaConfigID,
 		BalanceThreshold:       in.BalanceThreshold,
 		RechargeMultiplier:     in.RechargeMultiplier,
@@ -181,33 +188,62 @@ func createChannel(c *gin.Context, d *Deps) {
 }
 
 func channelOutputs(d *Deps, list []storage.Channel) []channelOutput {
+	// 列表路径：先把 NewAPI 渠道的 session 批量预取回来（单条 IN 查询），
+	// 替代旧的逐行 FindByChannel（渠道列表页的 1+N 查询）。
+	sessions := prefetchChannelSessions(d, list)
 	out := make([]channelOutput, 0, len(list))
 	for _, ch := range list {
-		out = append(out, channelOutputFor(d, ch))
+		out = append(out, channelOutputWithSession(d, ch, sessions[ch.ID]))
 	}
 	return out
 }
 
+// channelOutputFor 单渠道路径：session 按需单查（token 模式命中时不查库）。
+// 列表路径请用 channelOutputs，内部会批量预取 session。
 func channelOutputFor(d *Deps, ch storage.Channel) channelOutput {
 	out := channelOutput{Channel: ch}
 	out.UserID = channelUserID(d, &ch)
 	return out
 }
 
+// channelOutputWithSession 列表路径：session 由 prefetchChannelSessions 批量取回，可能为 nil。
+func channelOutputWithSession(d *Deps, ch storage.Channel, session *storage.AuthSession) channelOutput {
+	out := channelOutput{Channel: ch}
+	out.UserID = channelUserIDWithSession(d, &ch, session)
+	return out
+}
+
+// prefetchChannelSessions 为渠道列表一次性批量取回 NewAPI 渠道的 session，键为渠道 ID。
+// 查询失败时按无 session 处理，与单行路径静默忽略错误的行为保持一致。
+func prefetchChannelSessions(d *Deps, list []storage.Channel) map[uint]*storage.AuthSession {
+	if d == nil || d.Sessions == nil {
+		return nil
+	}
+	// 只有 NewAPI 渠道会用到 session 里的 user_id，其余类型不必查。
+	ids := make([]uint, 0, len(list))
+	for _, ch := range list {
+		if ch.Type == storage.ChannelTypeNewAPI {
+			ids = append(ids, ch.ID)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	sessions, err := d.Sessions.ListByChannels(ids)
+	if err != nil {
+		return nil
+	}
+	return sessions
+}
+
+// channelUserID 解析渠道在上游的用户 ID（仅 NewAPI 渠道）：
+// token 模式优先从凭据 JSON 取 user_id，未命中再回落到已保存的登录 session。
 func channelUserID(d *Deps, ch *storage.Channel) string {
 	if d == nil || ch == nil || ch.Type != storage.ChannelTypeNewAPI {
 		return ""
 	}
-	if ch.CredentialMode == storage.CredentialModeToken && d.Cipher != nil && ch.PasswordCipher != "" {
-		raw, err := d.Cipher.Decrypt(ch.PasswordCipher)
-		if err == nil {
-			var cred channel.NewAPITokenCredential
-			if json.Unmarshal([]byte(raw), &cred) == nil {
-				if userID := strings.TrimSpace(cred.UserID); userID != "" {
-					return userID
-				}
-			}
-		}
+	if userID := tokenCredentialUserID(d, ch); userID != "" {
+		return userID
 	}
 	if d.Sessions != nil {
 		session, err := d.Sessions.FindByChannel(ch.ID)
@@ -216,6 +252,38 @@ func channelUserID(d *Deps, ch *storage.Channel) string {
 		}
 	}
 	return ""
+}
+
+// channelUserIDWithSession 同 channelUserID，但 session 由调用方传入（批量预取的结果，可为 nil），
+// 不再逐行查询 auth_sessions。
+func channelUserIDWithSession(d *Deps, ch *storage.Channel, session *storage.AuthSession) string {
+	if d == nil || ch == nil || ch.Type != storage.ChannelTypeNewAPI {
+		return ""
+	}
+	if userID := tokenCredentialUserID(d, ch); userID != "" {
+		return userID
+	}
+	if session != nil {
+		return strings.TrimSpace(session.UserID)
+	}
+	return ""
+}
+
+// tokenCredentialUserID 从 token 模式凭据 JSON 里解出 user_id；
+// 非 token 模式、解密或解析失败时返回空串，由调用方回落到 session。
+func tokenCredentialUserID(d *Deps, ch *storage.Channel) string {
+	if ch.CredentialMode != storage.CredentialModeToken || d.Cipher == nil || ch.PasswordCipher == "" {
+		return ""
+	}
+	raw, err := d.Cipher.Decrypt(ch.PasswordCipher)
+	if err != nil {
+		return ""
+	}
+	var cred channel.NewAPITokenCredential
+	if json.Unmarshal([]byte(raw), &cred) != nil {
+		return ""
+	}
+	return strings.TrimSpace(cred.UserID)
 }
 
 func getChannel(c *gin.Context, d *Deps) {
@@ -256,6 +324,7 @@ func updateChannel(c *gin.Context, d *Deps) {
 	updated, err := d.ChannelSvc.Update(id, channel.UpdateInput{
 		Name:                   in.Name,
 		SiteURL:                in.SiteURL,
+		APIBaseURL:             in.APIBaseURL,
 		Username:               in.Username,
 		SortOrder:              in.SortOrder,
 		Password:               in.Password,
@@ -266,6 +335,7 @@ func updateChannel(c *gin.Context, d *Deps) {
 		IgnoreAnnouncements:    in.IgnoreAnnouncements,
 		SubscriptionEnabled:    subscriptionEnabled,
 		ProxyEnabled:           in.ProxyEnabled,
+		TLSInsecureSkipVerify:  in.TLSInsecureSkipVerify,
 		CaptchaConfigID:        in.CaptchaConfigID,
 		BalanceThreshold:       in.BalanceThreshold,
 		RechargeMultiplier:     in.RechargeMultiplier,
@@ -647,6 +717,41 @@ func channelRates(c *gin.Context, d *Deps) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"data": list})
+}
+
+// batchChannelRates 按 ids=1,2,3 一次返回多个渠道的倍率快照，键为渠道 ID 字符串。
+// 首页渠道卡片用它替代逐卡请求 /channels/:id/rates。
+func batchChannelRates(c *gin.Context, d *Deps) {
+	idsParam := strings.TrimSpace(c.Query("ids"))
+	grouped := map[string][]storage.RateSnapshot{}
+	if idsParam == "" {
+		c.JSON(http.StatusOK, gin.H{"data": grouped})
+		return
+	}
+	parts := strings.Split(idsParam, ",")
+	ids := make([]uint, 0, len(parts))
+	for _, p := range parts {
+		v, err := strconv.ParseUint(strings.TrimSpace(p), 10, 32)
+		if err != nil || v == 0 {
+			fail(c, http.StatusBadRequest, fmt.Errorf("无效渠道 ID: %q", p))
+			return
+		}
+		ids = append(ids, uint(v))
+	}
+	list, err := d.Rates.ListByChannels(ids)
+	if err != nil {
+		fail(c, http.StatusInternalServerError, err)
+		return
+	}
+	// 预置空数组，让前端能区分"该渠道没有分组"和"没请求这个渠道"。
+	for _, id := range ids {
+		grouped[strconv.FormatUint(uint64(id), 10)] = []storage.RateSnapshot{}
+	}
+	for _, snap := range list {
+		key := strconv.FormatUint(uint64(snap.ChannelID), 10)
+		grouped[key] = append(grouped[key], snap)
+	}
+	c.JSON(http.StatusOK, gin.H{"data": grouped})
 }
 
 func balanceHistory(c *gin.Context, d *Deps) {

@@ -82,16 +82,26 @@ func (p *antiCaptcha) SolveTurnstile(ctx context.Context, siteKey, pageURL strin
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 
+	var lastPollErr error
 	for {
 		select {
 		case <-ctx.Done():
 			return "", ctx.Err()
 		case <-ticker.C:
 			if time.Now().After(deadline) {
+				if lastPollErr != nil {
+					return "", fmt.Errorf("anticaptcha: timed out waiting for solution, last poll error: %w", lastPollErr)
+				}
 				return "", errors.New("anticaptcha: timed out waiting for solution")
 			}
 			token, ready, err := p.fetchResult(ctx, taskID)
 			if err != nil {
+				// 任务已计费：瞬时失败不放弃任务，继续轮询到总超时；
+				// 只有平台明确返回任务失败才立即退出。
+				if isTransientPoll(err) {
+					lastPollErr = err
+					continue
+				}
 				return "", err
 			}
 			if ready {
@@ -117,6 +127,10 @@ func (p *antiCaptcha) createTask(ctx context.Context, siteKey, pageURL string) (
 		Post(p.base + "/createTask")
 	if err != nil {
 		return "", fmt.Errorf("anticaptcha createTask http: %w", err)
+	}
+	// 网关 / CDN 返回非 2xx（常见 502 HTML 页）时直接报状态码，避免 JSON 解码错误误导排查。
+	if resp.IsError() {
+		return "", fmt.Errorf("anticaptcha createTask: unexpected http status %s", resp.Status())
 	}
 	var r antiCaptchaCreateResp
 	if err := json.Unmarshal(resp.Body(), &r); err != nil {
@@ -148,11 +162,15 @@ func (p *antiCaptcha) fetchResult(ctx context.Context, taskID string) (string, b
 		}).
 		Post(p.base + "/getTaskResult")
 	if err != nil {
-		return "", false, fmt.Errorf("anticaptcha getTaskResult http: %w", err)
+		return "", false, transientPoll(fmt.Errorf("anticaptcha getTaskResult http: %w", err))
+	}
+	// 非 2xx（常见网关 502 HTML 页）按瞬时失败处理并报清状态码，而不是让 JSON 解码错误误导排查。
+	if resp.IsError() {
+		return "", false, transientPoll(fmt.Errorf("anticaptcha getTaskResult: unexpected http status %s", resp.Status()))
 	}
 	var r antiCaptchaResultResp
 	if err := json.Unmarshal(resp.Body(), &r); err != nil {
-		return "", false, fmt.Errorf("anticaptcha getTaskResult decode: %w", err)
+		return "", false, transientPoll(fmt.Errorf("anticaptcha getTaskResult decode: %w", err))
 	}
 	if r.ErrorID != 0 {
 		return "", false, fmt.Errorf("anticaptcha getTaskResult: %s %s", r.ErrorCode, r.ErrorDescription)

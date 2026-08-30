@@ -109,20 +109,16 @@ func (rt *Runtime) HandleModels(c *gin.Context) {
 			}
 			routeMapping := ParseModelMapping(route.ModelMappingJSON)
 			for _, m := range models {
-				id := m
-				for src, dst := range routeMapping {
-					if dst == m && src != "*" {
-						id = src
-						break
+				// 映射按转发顺序叠加（路由 → 组）；逐层反向扫描显式
+				// alias，避免只反解一层时丢失客户端模型名。
+				for _, id := range ReverseModelIDs(m, routeMapping, groupMapping) {
+					// 白名单针对实际发送给该渠道的模型，而不是客户端
+					// 别名；否则映射后会把不支持的模型误发布出去。
+					if !RouteAllowsResolvedModel(&route, id, m) {
+						continue
 					}
+					add(id)
 				}
-				for src, dst := range groupMapping {
-					if dst == m && src != "*" {
-						id = src
-						break
-					}
-				}
-				add(id)
 			}
 		}
 		if mode == storage.GatewayModelsModeHybrid {
@@ -147,7 +143,7 @@ func (rt *Runtime) HandleModels(c *gin.Context) {
 func (rt *Runtime) fetchUpstreamModels(ctx context.Context, ch *storage.Channel, apiKey, userAgent string) ([]string, error) {
 	client := rt.httpClientForChannel(ch)
 	client.Timeout = 30 * time.Second
-	url := strings.TrimRight(ch.SiteURL, "/") + "/v1/models"
+	url := channelAPIBaseURL(ch) + "/v1/models"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, fmt.Errorf("build GET %s: %w", url, err)
@@ -202,6 +198,12 @@ func (rt *Runtime) HandleCountTokens(c *gin.Context) {
 		rt.writeAuthError(c, protocolAnthropic, err.Error())
 		return
 	}
+	releaseConcurrency, acquired := rt.acquireKeyConcurrency(auth.Key)
+	if !acquired {
+		rt.writeGatewayError(c, protocolAnthropic, http.StatusTooManyRequests, "rate_limit_error", "api key concurrency limit reached")
+		return
+	}
+	defer releaseConcurrency()
 	body, err := io.ReadAll(c.Request.Body)
 	if err != nil {
 		rt.writeGatewayError(c, protocolAnthropic, http.StatusBadRequest, "invalid_request_error", "failed to read body")
@@ -235,33 +237,43 @@ func (rt *Runtime) HandleCountTokens(c *gin.Context) {
 	})
 }
 
-// HandleUsage 用量相关端点。
+// HandleUsage GET /v1/usage — 当前 API Key 的安全用量摘要。
+//
+// 历史实现直接返回 GatewayUsageLogItem；该 DTO 含 upstream_url、路由、IP、UA 与
+// 原始错误正文，不能作为持有者接口。这里统一使用门户的脱敏聚合，即使管理员未打开
+// 匿名状态页也不重新暴露原始字段。
 func (rt *Runtime) HandleUsage(c *gin.Context) {
 	_ = rt.ensureGatewayRequestID(c)
-	auth, err := rt.Authenticate(c)
+	auth, err := rt.authenticatePortal(c)
 	if err != nil {
 		rt.writeAuthError(c, protocolOpenAI, err.Error())
 		return
 	}
 	if rt.Usage == nil {
-		c.JSON(http.StatusOK, gin.H{"object": "list", "data": []any{}})
+		c.JSON(http.StatusOK, gin.H{
+			"object":   "usage",
+			"balance":  makePortalBalance(auth.Key, rt.gatewayRuntime().PointsPerUSD),
+			"summary":  storage.GatewayPortalUsageSummary{},
+			"by_model": []storage.GatewayPortalUsageModel{},
+			"recent":   []storage.GatewayPortalUsageRecord{},
+		})
 		return
 	}
-	page, err := rt.Usage.List(storage.GatewayUsageQuery{
-		GatewayKeyID: auth.Key.ID,
-		Page:         1,
-		PageSize:     50,
-	})
+	to := time.Now()
+	from := to.Add(-publicPortalUsageLookback)
+	usage, err := rt.Usage.PortalUsage(auth.Key.ID, from, to, 50)
 	if err != nil {
 		rt.writeGatewayError(c, protocolOpenAI, http.StatusInternalServerError, "api_error", err.Error())
 		return
 	}
-	stats, _ := rt.Usage.Stats(storage.GatewayUsageQuery{GatewayKeyID: auth.Key.ID})
 	c.JSON(http.StatusOK, gin.H{
-		"object": "usage",
-		"key_id": auth.Key.ID,
-		"stats":  stats,
-		"recent": page.Items,
+		"object":     "usage",
+		"balance":    makePortalBalance(auth.Key, rt.gatewayRuntime().PointsPerUSD),
+		"summary":    usage.Summary,
+		"by_model":   usage.Models,
+		"recent":     usage.Recent,
+		"usage_from": from,
+		"usage_to":   to,
 	})
 }
 
@@ -288,105 +300,146 @@ func (rt *Runtime) HandleResponsesWebSocket(c *gin.Context) {
 	})
 }
 
-// HandleGeminiModels GET /v1beta/models
-
+// HandleGeminiModels handles GET /v1beta/models and /v1beta/models/{model}.
+// It intentionally serves the persisted group directory: calling models must
+// not launch an upstream probe or expose a mapped upstream model name.
 func (rt *Runtime) HandleGeminiModels(c *gin.Context) {
-	// 复用 OpenAI models 列表，包装为 Gemini 风格（简化兼容）
 	reqID := rt.ensureGatewayRequestID(c)
 	auth, err := rt.Authenticate(c)
 	if err != nil {
-		c.JSON(http.StatusUnauthorized, gin.H{
-			"error":                     gin.H{"message": err.Error(), "code": 401},
-			jsonKeyUpstreamOpsRequestID: reqID,
-		})
+		rt.writeGeminiError(c, http.StatusUnauthorized, 401, "UNAUTHENTICATED", err.Error(), reqID)
 		return
 	}
-	// 调内部 HandleModels 逻辑太重，直接读组 models
-	group := auth.Group
-	list := rt.ParseModelsJSON(group.ModelsJSON)
+	list := rt.ParseModelsJSON(auth.Group.ModelsJSON)
 	models := make([]gin.H, 0, len(list))
 	for _, m := range list {
-		name := "models/" + m.ID
-		models = append(models, gin.H{
-			"name":                       name,
-			"displayName":                m.ID,
-			"supportedGenerationMethods": []string{"generateContent", "countTokens"},
-		})
+		models = append(models, rt.geminiModelDescriptor(m.ID))
 	}
-	if len(models) == 0 {
-		// 回退：走上游 /v1/models 聚合
-		rt.HandleModels(c)
+
+	requested := strings.TrimPrefix(strings.TrimSpace(c.Param("model")), "/")
+	requested = strings.TrimPrefix(requested, "models/")
+	if requested != "" {
+		for _, model := range models {
+			name, _ := model["name"].(string)
+			if strings.TrimPrefix(name, "models/") == requested {
+				c.JSON(http.StatusOK, model)
+				return
+			}
+		}
+		rt.writeGeminiError(c, http.StatusNotFound, 404, "NOT_FOUND", "model not found", reqID)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"models": models})
 }
 
-// HandleGeminiGenerate POST /v1beta/models/*modelAction
-// 将 Gemini generateContent 粗转为 OpenAI chat 再转发，响应简化回传。
+func (rt *Runtime) geminiModelDescriptor(model string) gin.H {
+	model = strings.TrimPrefix(strings.TrimSpace(model), "models/")
+	return gin.H{
+		"name":                       "models/" + model,
+		"displayName":                model,
+		"supportedGenerationMethods": []string{"generateContent", "streamGenerateContent", "countTokens"},
+	}
+}
 
+// HandleGeminiGenerate adapts the Gemini GenerateContent HTTP API to the
+// gateway's canonical Chat path. The rest of the request stays in HandleForward
+// so Gemini receives the same route selection, mapping, retry and billing
+// semantics as every other public protocol.
 func (rt *Runtime) HandleGeminiGenerate(c *gin.Context) {
 	reqID := rt.ensureGatewayRequestID(c)
-	action := c.Param("modelAction") // e.g. /gemini-pro:generateContent
-	action = strings.TrimPrefix(action, "/")
-	// 解析 model:action
-	modelName := action
-	if i := strings.LastIndex(action, ":"); i >= 0 {
-		modelName = action[:i]
+	modelName, action := splitGeminiModelAction(c.Param("modelAction"))
+	if modelName == "" || action == "" {
+		rt.writeGeminiError(c, http.StatusBadRequest, 400, "INVALID_ARGUMENT", "expected /models/{model}:generateContent", reqID)
+		return
 	}
-	modelName = strings.TrimPrefix(modelName, "models/")
+	switch action {
+	case "countTokens":
+		rt.HandleGeminiCountTokens(c, modelName)
+		return
+	case "generateContent", "streamGenerateContent":
+	default:
+		rt.writeGeminiError(c, http.StatusNotImplemented, 501, "UNIMPLEMENTED", "Gemini action "+action+" is not implemented", reqID)
+		return
+	}
 
 	body, err := io.ReadAll(c.Request.Body)
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"error":                     gin.H{"message": "bad body"},
-			jsonKeyUpstreamOpsRequestID: reqID,
-		})
+		rt.writeGeminiError(c, http.StatusBadRequest, 400, "INVALID_ARGUMENT", "failed to read body", reqID)
 		return
 	}
-	// contents → messages 粗转
-	var gem map[string]any
-	_ = json.Unmarshal(body, &gem)
-	var messages []any
-	if contents, ok := gem["contents"].([]any); ok {
-		for _, raw := range contents {
-			cm, _ := raw.(map[string]any)
-			if cm == nil {
-				continue
-			}
-			role, _ := cm["role"].(string)
-			if role == "model" {
-				role = "assistant"
-			}
-			if role == "" {
-				role = "user"
-			}
-			text := ""
-			if parts, ok := cm["parts"].([]any); ok {
-				var b strings.Builder
-				for _, p := range parts {
-					if pm, ok := p.(map[string]any); ok {
-						if t, ok := pm["text"].(string); ok {
-							b.WriteString(t)
-						}
-					}
-				}
-				text = b.String()
-			}
-			messages = append(messages, map[string]any{"role": role, "content": text})
-		}
+	stream := action == "streamGenerateContent"
+	chatBody, err := protocol.GeminiToOpenAIChatRequest(body, modelName, stream)
+	if err != nil {
+		rt.writeGeminiError(c, http.StatusBadRequest, 400, "INVALID_ARGUMENT", err.Error(), reqID)
+		return
 	}
-	if len(messages) == 0 {
-		messages = []any{map[string]any{"role": "user", "content": string(body)}}
+	// Gemini SDKs normally use X-Goog-Api-Key. Keep API keys out of query
+	// strings, but accept that header as the safe header equivalent of X-API-Key.
+	if c.GetHeader("Authorization") == "" && c.GetHeader("x-api-key") == "" && c.GetHeader("x-goog-api-key") != "" {
+		c.Request.Header.Set("x-api-key", c.GetHeader("x-goog-api-key"))
 	}
-	chatBody, _ := json.Marshal(map[string]any{
-		"model":    modelName,
-		"messages": messages,
-		"stream":   false,
-	})
-	// 伪造 body 走标准转发
 	c.Request.Body = io.NopCloser(bytes.NewReader(chatBody))
 	c.Request.ContentLength = int64(len(chatBody))
+	c.Request.Header.Set("Content-Type", "application/json")
+	previousWriter := c.Writer
+	c.Writer = newGeminiResponseWriter(previousWriter, stream, modelName)
+	defer func() { c.Writer = previousWriter }()
 	rt.HandleForward(c, "/v1/chat/completions", protocol.KindOpenAIChat)
+}
+
+// HandleGeminiCountTokens offers the native Gemini response shape. There is no
+// common upstream count endpoint across Chat, Responses and Anthropic, so it
+// uses the same local estimate fallback as the existing gateway count handler.
+func (rt *Runtime) HandleGeminiCountTokens(c *gin.Context, model string) {
+	reqID := rt.ensureGatewayRequestID(c)
+	auth, err := rt.Authenticate(c)
+	if err != nil {
+		rt.writeGeminiError(c, http.StatusUnauthorized, 401, "UNAUTHENTICATED", err.Error(), reqID)
+		return
+	}
+	releaseConcurrency, acquired := rt.acquireKeyConcurrency(auth.Key)
+	if !acquired {
+		rt.writeGeminiError(c, http.StatusTooManyRequests, 429, "RESOURCE_EXHAUSTED", "api key concurrency limit reached", reqID)
+		return
+	}
+	defer releaseConcurrency()
+	body, err := io.ReadAll(c.Request.Body)
+	if err != nil {
+		rt.writeGeminiError(c, http.StatusBadRequest, 400, "INVALID_ARGUMENT", "failed to read body", reqID)
+		return
+	}
+	if RequestHasVisualInput(body) && !rt.visionEnabledForModel(auth.Group, model) {
+		rt.writeGeminiError(c, http.StatusBadRequest, 400, "INVALID_ARGUMENT", "visual input is not enabled for this model", reqID)
+		return
+	}
+	chatBody, err := protocol.GeminiToOpenAIChatRequest(body, model, false)
+	if err != nil {
+		rt.writeGeminiError(c, http.StatusBadRequest, 400, "INVALID_ARGUMENT", err.Error(), reqID)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"totalTokens": rt.estimateTokenCount(chatBody)})
+}
+
+func splitGeminiModelAction(raw string) (model, action string) {
+	raw = strings.TrimPrefix(strings.TrimSpace(raw), "/")
+	model, action, _ = strings.Cut(raw, ":")
+	model = strings.TrimPrefix(strings.TrimSpace(model), "models/")
+	action = strings.TrimSpace(action)
+	return model, action
+}
+
+func (rt *Runtime) writeGeminiError(c *gin.Context, httpStatus, code int, status, message, reqID string) {
+	if reqID == "" {
+		reqID = rt.ensureGatewayRequestID(c)
+	}
+	c.JSON(httpStatus, gin.H{
+		"error": gin.H{
+			"code":    code,
+			"status":  status,
+			"message": message,
+		},
+		jsonKeyUpstreamOpsRequestID: reqID,
+	})
 }
 
 // JSON / Header 中的网关请求 ID 字段（与使用记录 request_id 一致，便于排查）

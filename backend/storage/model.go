@@ -37,24 +37,27 @@ const (
 //
 // 复用 PasswordCipher 而不新增 TokenCipher 是为了让现有的 GORM 行 / 加密路径 / 迁移流程零变动。
 type Channel struct {
-	ID                     uint           `gorm:"primaryKey" json:"id"`
-	Name                   string         `gorm:"size:128;not null;uniqueIndex" json:"name"`
-	Type                   ChannelType    `gorm:"size:32;not null;index" json:"type"`
-	SiteURL                string         `gorm:"size:512;not null" json:"site_url"`
-	Username               string         `gorm:"size:256;not null" json:"username"`
-	SortOrder              int            `gorm:"not null;default:1" json:"sort_order"`
-	PasswordCipher         string         `gorm:"size:4096;not null" json:"-"`
-	CredentialMode         CredentialMode `gorm:"size:16;not null;default:'password'" json:"credential_mode"`
-	LoginExtraParams       string         `gorm:"type:text" json:"login_extra_params"`
-	TurnstileEnabled       bool           `gorm:"default:false" json:"turnstile_enabled"`
-	IgnoreAnnouncements    bool           `gorm:"default:false" json:"ignore_announcements"`
-	SubscriptionEnabled    bool           `gorm:"default:false" json:"subscription_enabled"`
-	ProxyEnabled           bool           `gorm:"default:false" json:"proxy_enabled"`
-	CaptchaConfigID        *uint          `json:"captcha_config_id,omitempty"`
-	BalanceThreshold       float64        `gorm:"default:0" json:"balance_threshold"`
-	RechargeMultiplier     *float64       `json:"recharge_multiplier,omitempty"`
-	RechargeMultiplierMode string         `gorm:"size:16;not null;default:'divide'" json:"recharge_multiplier_mode"`
-	MonitorEnabled         bool           `gorm:"default:true" json:"monitor_enabled"`
+	ID                  uint           `gorm:"primaryKey" json:"id"`
+	Name                string         `gorm:"size:128;not null;uniqueIndex" json:"name"`
+	Type                ChannelType    `gorm:"size:32;not null;index" json:"type"`
+	SiteURL             string         `gorm:"size:512;not null" json:"site_url"`
+	APIBaseURL          string         `gorm:"size:512;not null;default:''" json:"api_base_url"`
+	Username            string         `gorm:"size:256;not null" json:"username"`
+	SortOrder           int            `gorm:"not null;default:1" json:"sort_order"`
+	PasswordCipher      string         `gorm:"size:4096;not null" json:"-"`
+	CredentialMode      CredentialMode `gorm:"size:16;not null;default:'password'" json:"credential_mode"`
+	LoginExtraParams    string         `gorm:"type:text" json:"login_extra_params"`
+	TurnstileEnabled    bool           `gorm:"default:false" json:"turnstile_enabled"`
+	IgnoreAnnouncements bool           `gorm:"default:false" json:"ignore_announcements"`
+	SubscriptionEnabled bool           `gorm:"default:false" json:"subscription_enabled"`
+	ProxyEnabled        bool           `gorm:"default:false" json:"proxy_enabled"`
+	// TLSInsecureSkipVerify 跳过上游 HTTPS 证书校验（自签 / 仅 IP 访问等）。默认 false。
+	TLSInsecureSkipVerify  bool     `gorm:"default:false" json:"tls_insecure_skip_verify"`
+	CaptchaConfigID        *uint    `json:"captcha_config_id,omitempty"`
+	BalanceThreshold       float64  `gorm:"default:0" json:"balance_threshold"`
+	RechargeMultiplier     *float64 `json:"recharge_multiplier,omitempty"`
+	RechargeMultiplierMode string   `gorm:"size:16;not null;default:'divide'" json:"recharge_multiplier_mode"`
+	MonitorEnabled         bool     `gorm:"default:true" json:"monitor_enabled"`
 
 	// 最近一次采集结果（聚合视图，便于列表页直接展示）
 	LastBalance   *float64   `json:"last_balance,omitempty"`
@@ -62,6 +65,11 @@ type Channel struct {
 	TodayCost     *float64   `json:"today_cost,omitempty"`
 	TotalCost     *float64   `json:"total_cost,omitempty"`
 	LastError     string     `gorm:"type:text" json:"last_error,omitempty"`
+
+	// 订阅用量缓存（connector.SubscriptionUsageInfo 的 JSON）。余额扫描周期或手动查询
+	// 订阅用量时写入；首页瓦片直接读缓存，避免挂载即实时打上游触发 CF 挑战。
+	LastSubscriptionUsage   string     `gorm:"type:text" json:"last_subscription_usage,omitempty"`
+	LastSubscriptionUsageAt *time.Time `json:"last_subscription_usage_at,omitempty"`
 
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
@@ -89,10 +97,11 @@ func (AuthSession) TableName() string { return "auth_sessions" }
 type CaptchaProviderType string
 
 const (
-	CaptchaCapSolver   CaptchaProviderType = "capsolver"
-	CaptchaTwoCaptcha  CaptchaProviderType = "2captcha"
-	CaptchaAntiCaptcha CaptchaProviderType = "anticaptcha"
-	CaptchaYesCaptcha  CaptchaProviderType = "yescaptcha"
+	CaptchaCapSolver    CaptchaProviderType = "capsolver"
+	CaptchaTwoCaptcha   CaptchaProviderType = "2captcha"
+	CaptchaAntiCaptcha  CaptchaProviderType = "anticaptcha"
+	CaptchaYesCaptcha   CaptchaProviderType = "yescaptcha"
+	CaptchaCloakBrowser CaptchaProviderType = "cloakbrowser" // 自建：Playwright + CloakBrowser mint
 )
 
 // CaptchaConfig 打码平台配置。APIKeyCipher 加密保存，Extra 存放各平台差异化 JSON。
@@ -118,13 +127,14 @@ func (CaptchaConfig) TableName() string { return "captcha_configs" }
 // RateSnapshot 渠道当前观察到的模型 / 分组倍率快照。upsert per (channel_id, model_name)。
 // 实际的"变化历史"在 RateChangeLog；此表只保存当前状态。
 type RateSnapshot struct {
-	ID              uint    `gorm:"primaryKey" json:"id"`
-	ChannelID       uint    `gorm:"not null;uniqueIndex:idx_rate_chan_model" json:"channel_id"`
-	RemoteGroupID   *int64  `json:"remote_group_id,omitempty"`
-	ModelName       string  `gorm:"size:256;not null;uniqueIndex:idx_rate_chan_model" json:"model_name"`
-	Description     string  `gorm:"size:512" json:"description,omitempty"`
-	Ratio           float64 `gorm:"not null" json:"ratio"`
-	CompletionRatio float64 `json:"completion_ratio"`
+	ID              uint     `gorm:"primaryKey" json:"id"`
+	ChannelID       uint     `gorm:"not null;uniqueIndex:idx_rate_chan_model" json:"channel_id"`
+	RemoteGroupID   *int64   `json:"remote_group_id,omitempty"`
+	ModelName       string   `gorm:"size:256;not null;uniqueIndex:idx_rate_chan_model" json:"model_name"`
+	Description     string   `gorm:"size:512" json:"description,omitempty"`
+	Platforms       []string `gorm:"serializer:json;type:text" json:"platforms,omitempty"`
+	Ratio           float64  `gorm:"not null" json:"ratio"`
+	CompletionRatio float64  `json:"completion_ratio"`
 
 	FirstSeenAt time.Time `json:"first_seen_at"`
 	LastSeenAt  time.Time `json:"last_seen_at"`
@@ -132,16 +142,32 @@ type RateSnapshot struct {
 
 func (RateSnapshot) TableName() string { return "rate_snapshots" }
 
+// UpstreamMonitorRateLink 把上游状态页的监控项目与本地倍率快照显式关联。
+// 监控项目 ID 只在单个渠道内有意义，因此以 (channel_id, monitor_item_id) 唯一。
+// 不根据名称静默绑定：名称只能用于给管理端生成候选，最终关联必须由用户确认。
+type UpstreamMonitorRateLink struct {
+	ID             uint      `gorm:"primaryKey" json:"id"`
+	ChannelID      uint      `gorm:"not null;uniqueIndex:idx_monitor_rate_link;index" json:"channel_id"`
+	MonitorItemID  int64     `gorm:"not null;uniqueIndex:idx_monitor_rate_link" json:"monitor_item_id"`
+	RateSnapshotID uint      `gorm:"not null;index" json:"rate_snapshot_id"`
+	CreatedAt      time.Time `json:"created_at"`
+	UpdatedAt      time.Time `json:"updated_at"`
+}
+
+func (UpstreamMonitorRateLink) TableName() string { return "upstream_monitor_rate_links" }
+
 // RateChangeLog 倍率变化历史。每次扫描发现差异时写入一行。
+//
+// (channel_id, changed_at) 复合索引服务「按渠道倒序翻页」的热查询，避免先按渠道过滤再全量排序。
 type RateChangeLog struct {
 	ID                 uint      `gorm:"primaryKey" json:"id"`
-	ChannelID          uint      `gorm:"not null;index" json:"channel_id"`
+	ChannelID          uint      `gorm:"not null;index;index:idx_rate_changes_channel_changed,priority:1" json:"channel_id"`
 	ModelName          string    `gorm:"size:256;not null;index" json:"model_name"`
 	OldRatio           *float64  `json:"old_ratio,omitempty"`
 	NewRatio           float64   `gorm:"not null" json:"new_ratio"`
 	OldCompletionRatio *float64  `json:"old_completion_ratio,omitempty"`
 	NewCompletionRatio float64   `json:"new_completion_ratio"`
-	ChangedAt          time.Time `gorm:"not null;index" json:"changed_at"`
+	ChangedAt          time.Time `gorm:"not null;index;index:idx_rate_changes_channel_changed,priority:2" json:"changed_at"`
 }
 
 func (RateChangeLog) TableName() string { return "rate_change_logs" }
@@ -165,11 +191,13 @@ type UpstreamAnnouncement struct {
 func (UpstreamAnnouncement) TableName() string { return "upstream_announcements" }
 
 // BalanceSnapshot 周期性余额采样，用于图表展示。
+//
+// (channel_id, sampled_at) 复合索引服务「单渠道余额历史倒序」的热查询。
 type BalanceSnapshot struct {
 	ID        uint      `gorm:"primaryKey" json:"id"`
-	ChannelID uint      `gorm:"not null;index" json:"channel_id"`
+	ChannelID uint      `gorm:"not null;index;index:idx_balance_snapshots_channel_sampled,priority:1" json:"channel_id"`
 	Balance   float64   `gorm:"not null" json:"balance"`
-	SampledAt time.Time `gorm:"not null;index" json:"sampled_at"`
+	SampledAt time.Time `gorm:"not null;index;index:idx_balance_snapshots_channel_sampled,priority:2" json:"sampled_at"`
 }
 
 func (BalanceSnapshot) TableName() string { return "balance_snapshots" }
@@ -183,6 +211,43 @@ type CostSnapshot struct {
 }
 
 func (CostSnapshot) TableName() string { return "cost_snapshots" }
+
+// FinanceEntry is a user-entered cash ledger record. Upstream balance and cost
+// snapshots are operational measurements; they are deliberately not used as a
+// substitute for a real payment record.
+type FinanceEntryKind string
+
+const (
+	FinanceEntryRecharge FinanceEntryKind = "recharge"
+	FinanceEntryIncome   FinanceEntryKind = "income"
+	FinanceEntryExpense  FinanceEntryKind = "expense"
+	FinanceEntryRefund   FinanceEntryKind = "refund"
+)
+
+type FinancePaymentMethod string
+
+const (
+	FinancePaymentWeChat FinancePaymentMethod = "wechat"
+	FinancePaymentAlipay FinancePaymentMethod = "alipay"
+	FinancePaymentBank   FinancePaymentMethod = "bank"
+	FinancePaymentCash   FinancePaymentMethod = "cash"
+	FinancePaymentOther  FinancePaymentMethod = "other"
+)
+
+type FinanceEntry struct {
+	ID            uint                 `gorm:"primaryKey" json:"id"`
+	ChannelID     *uint                `gorm:"index" json:"channel_id,omitempty"`
+	Kind          FinanceEntryKind     `gorm:"size:16;not null;index" json:"kind"`
+	Amount        float64              `gorm:"not null" json:"amount"`
+	Currency      string               `gorm:"size:12;not null;default:'USD'" json:"currency"`
+	PaymentMethod FinancePaymentMethod `gorm:"size:16;not null;default:'other';index" json:"payment_method"`
+	Note          string               `gorm:"size:1024" json:"note,omitempty"`
+	OccurredAt    time.Time            `gorm:"not null;index;index:idx_finance_entries_occurred,priority:1" json:"occurred_at"`
+	CreatedAt     time.Time            `json:"created_at"`
+	UpdatedAt     time.Time            `json:"updated_at"`
+}
+
+func (FinanceEntry) TableName() string { return "finance_entries" }
 
 // NotificationChannelType 通知渠道类型。第一版至少 telegram，其它预留。
 type NotificationChannelType string
@@ -280,14 +345,16 @@ const (
 )
 
 // MonitorLog 每次扫描 / 登录尝试的结果，便于诊断失败。
+//
+// (channel_id, started_at) 复合索引服务「单渠道日志倒序」的热查询。
 type MonitorLog struct {
 	ID           uint       `gorm:"primaryKey" json:"id"`
-	ChannelID    uint       `gorm:"not null;index" json:"channel_id"`
+	ChannelID    uint       `gorm:"not null;index;index:idx_monitor_logs_channel_started,priority:1" json:"channel_id"`
 	Job          MonitorJob `gorm:"size:32;not null;index" json:"job"`
 	Success      bool       `gorm:"not null" json:"success"`
 	ErrorMessage string     `gorm:"type:text" json:"error_message,omitempty"`
 	DurationMS   int64      `json:"duration_ms"`
-	StartedAt    time.Time  `gorm:"not null;index" json:"started_at"`
+	StartedAt    time.Time  `gorm:"not null;index;index:idx_monitor_logs_channel_started,priority:2" json:"started_at"`
 	FinishedAt   time.Time  `json:"finished_at"`
 }
 
@@ -335,66 +402,175 @@ func (UpstreamSyncTargetGroup) TableName() string { return "upstream_sync_target
 //
 // 分组名称和名称模板创建后固定，不允许二次修改，避免远端对象命名漂移。
 type UpstreamSyncGroup struct {
-	ID                       uint       `gorm:"primaryKey" json:"id"`
-	DisplayName              string     `gorm:"size:256;not null;default:''" json:"display_name"`
-	NameTemplate             string     `gorm:"size:256;not null" json:"name_template"`
-	Name                     string     `gorm:"size:256;not null;uniqueIndex" json:"name"`
-	TargetID                 uint       `gorm:"not null;index" json:"target_id"`
-	TargetGroupIDsJSON       string     `gorm:"type:text;not null" json:"target_group_ids"`
-	Platform                 string     `gorm:"size:64;not null" json:"platform"`
-	ModelLimitsMode          string     `gorm:"size:32;not null;default:'sync_upstream'" json:"model_limits_mode"`
-	ModelLimitsText          string     `gorm:"type:text" json:"model_limits,omitempty"`
-	PoolModeEnabled          bool       `gorm:"default:false" json:"pool_mode_enabled"`
-	PoolModeRetryCount       int        `gorm:"default:10" json:"pool_mode_retry_count"`
-	PoolModeRetryStatusCodes string     `gorm:"type:text" json:"pool_mode_retry_status_codes,omitempty"`
-	CustomErrorCodesEnabled  bool       `gorm:"default:false" json:"custom_error_codes_enabled"`
-	CustomErrorCodes         string     `gorm:"type:text" json:"custom_error_codes,omitempty"`
-	RateSortDirection        string     `gorm:"size:16;not null;default:'asc'" json:"rate_sort_direction"`
-	Enabled                  bool       `gorm:"default:true" json:"enabled"`
-	ApplyStatus              string     `gorm:"size:64" json:"apply_status,omitempty"`
-	ApplyError               string     `gorm:"type:text" json:"apply_error,omitempty"`
-	LastAppliedAt            *time.Time `json:"last_applied_at,omitempty"`
-	CreatedAt                time.Time  `json:"created_at"`
-	UpdatedAt                time.Time  `json:"updated_at"`
+	ID                       uint   `gorm:"primaryKey" json:"id"`
+	DisplayName              string `gorm:"size:256;not null;default:''" json:"display_name"`
+	NameTemplate             string `gorm:"size:256;not null" json:"name_template"`
+	Name                     string `gorm:"size:256;not null;uniqueIndex" json:"name"`
+	TargetID                 uint   `gorm:"not null;index" json:"target_id"`
+	TargetGroupIDsJSON       string `gorm:"type:text;not null" json:"target_group_ids"`
+	Platform                 string `gorm:"size:64;not null" json:"platform"`
+	ModelLimitsMode          string `gorm:"size:32;not null;default:'sync_upstream'" json:"model_limits_mode"`
+	ModelLimitsText          string `gorm:"type:text" json:"model_limits,omitempty"`
+	PoolModeEnabled          bool   `gorm:"default:false" json:"pool_mode_enabled"`
+	PoolModeRetryCount       int    `gorm:"default:10" json:"pool_mode_retry_count"`
+	PoolModeRetryStatusCodes string `gorm:"type:text" json:"pool_mode_retry_status_codes,omitempty"`
+	CustomErrorCodesEnabled  bool   `gorm:"default:false" json:"custom_error_codes_enabled"`
+	CustomErrorCodes         string `gorm:"type:text" json:"custom_error_codes,omitempty"`
+	RateSortDirection        string `gorm:"size:16;not null;default:'asc'" json:"rate_sort_direction"`
+	// 账号倍率保护：达到暂停阈值时仅停止目标账号调度，回落到恢复阈值后再恢复。
+	AccountRateProtectionEnabled bool    `gorm:"not null;default:false" json:"account_rate_protection_enabled"`
+	AccountRatePauseThreshold    float64 `gorm:"not null;default:0" json:"account_rate_pause_threshold"`
+	AccountRateResumeThreshold   float64 `gorm:"not null;default:0" json:"account_rate_resume_threshold"`
+	// HealthCheck* 控制已同步账号的真实请求探测。探测失败或首字超时达到阈值后，
+	// 仅将目标 Sub2API 账号设为不可调度，不改变其 active/inactive 状态。
+	HealthCheckEnabled          bool `gorm:"not null;default:false" json:"health_check_enabled"`
+	HealthFirstTokenThresholdMS int  `gorm:"not null;default:10000" json:"health_first_token_threshold_ms"`
+	HealthFailureThreshold      int  `gorm:"not null;default:2" json:"health_failure_threshold"`
+	HealthRecoveryThreshold     int  `gorm:"not null;default:2" json:"health_recovery_threshold"`
+	// HealthUseUpstreamStatus 优先复用源 Sub2API 已完成的上游监控结果。只有
+	// 状态项目已显式关联到该源分组且采样足够新时才可替代真实模型探测；其余情况
+	// 自动回退到真实探测，避免把不相关或过期的状态用于调度决策。
+	HealthUseUpstreamStatus          bool `gorm:"not null;default:true" json:"health_use_upstream_status"`
+	HealthUpstreamStatusMaxAgeSecond int  `gorm:"not null;default:300" json:"health_upstream_status_max_age_seconds"`
+	// 目标分组调价：按同步账号有效倍率的平均值或高倍率占比触发，支持冷却后恢复基线。
+	TargetGroupRateAdjustmentEnabled bool       `gorm:"not null;default:false" json:"target_group_rate_adjustment_enabled"`
+	TargetGroupRateAverageThreshold  float64    `gorm:"not null;default:0" json:"target_group_rate_average_threshold"`
+	TargetGroupRateHighThreshold     float64    `gorm:"not null;default:0" json:"target_group_rate_high_threshold"`
+	TargetGroupRateHighPercentage    float64    `gorm:"not null;default:0" json:"target_group_rate_high_percentage"`
+	TargetGroupRateAdjustedValue     float64    `gorm:"not null;default:0" json:"target_group_rate_adjusted_value"`
+	TargetGroupRateRestoreEnabled    bool       `gorm:"not null;default:false" json:"target_group_rate_restore_enabled"`
+	TargetGroupRateCooldownMinutes   int        `gorm:"not null;default:0" json:"target_group_rate_cooldown_minutes"`
+	TargetGroupRateBaselineJSON      string     `gorm:"type:text;not null;default:'{}'" json:"-"`
+	TargetGroupRateAdjustmentActive  bool       `gorm:"not null;default:false" json:"target_group_rate_adjustment_active"`
+	TargetGroupRateLastChangedAt     *time.Time `json:"target_group_rate_last_changed_at,omitempty"`
+	Enabled                          bool       `gorm:"default:true" json:"enabled"`
+	ApplyStatus                      string     `gorm:"size:64" json:"apply_status,omitempty"`
+	ApplyError                       string     `gorm:"type:text" json:"apply_error,omitempty"`
+	LastAppliedAt                    *time.Time `json:"last_applied_at,omitempty"`
+	// RateScanDesiredHash 是最近一次成功应用后，由本地配置、渠道倍率快照和目标分组
+	// 生成的稳定指纹。倍率扫描先比较它，完全相同时无需访问源站或 Sub2API。
+	RateScanDesiredHash string    `gorm:"size:64;not null;default:''" json:"-"`
+	CreatedAt           time.Time `json:"created_at"`
+	UpdatedAt           time.Time `json:"updated_at"`
 }
 
 func (UpstreamSyncGroup) TableName() string { return "upstream_sync_groups" }
 
 // UpstreamSyncAccount 是同步分组下的一条账号同步配置。
 type UpstreamSyncAccount struct {
-	ID               uint      `gorm:"primaryKey" json:"id"`
-	SyncGroupID      uint      `gorm:"not null;index" json:"sync_group_id"`
-	Position         int       `gorm:"not null;default:0" json:"position"`
-	SourceChannelID  uint      `gorm:"not null;index" json:"source_channel_id"`
-	SourceGroupID    *int64    `json:"source_group_id,omitempty"`
-	SourceGroupName  string    `gorm:"size:256;not null;default:''" json:"source_group_name,omitempty"`
-	ProxyID          *int64    `json:"proxy_id,omitempty"`
-	Concurrency      int       `gorm:"default:10" json:"concurrency"`
-	Weight           int       `gorm:"default:1" json:"weight"`
-	RateConvertMode  string    `gorm:"size:32;not null;default:'raw'" json:"rate_convert_mode"`
-	RateConvertValue float64   `gorm:"default:1" json:"rate_convert_value"`
-	Enabled          bool      `gorm:"default:true" json:"enabled"`
-	TestEnabled      bool      `gorm:"default:false" json:"test_enabled"`
-	TestModel        string    `gorm:"size:256;not null;default:''" json:"test_model,omitempty"`
-	CreatedAt        time.Time `json:"created_at"`
-	UpdatedAt        time.Time `json:"updated_at"`
+	ID               uint    `gorm:"primaryKey" json:"id"`
+	SyncGroupID      uint    `gorm:"not null;index" json:"sync_group_id"`
+	Position         int     `gorm:"not null;default:0" json:"position"`
+	SourceChannelID  uint    `gorm:"not null;index" json:"source_channel_id"`
+	SourceGroupID    *int64  `json:"source_group_id,omitempty"`
+	SourceGroupName  string  `gorm:"size:256;not null;default:''" json:"source_group_name,omitempty"`
+	ProxyID          *int64  `json:"proxy_id,omitempty"`
+	Concurrency      int     `gorm:"default:10" json:"concurrency"`
+	Weight           int     `gorm:"default:1" json:"weight"`
+	RateConvertMode  string  `gorm:"size:32;not null;default:'raw'" json:"rate_convert_mode"`
+	RateConvertValue float64 `gorm:"default:1" json:"rate_convert_value"`
+	Enabled          bool    `gorm:"default:true" json:"enabled"`
+	// SchedulingPolicy 只控制目标账号是否参与调度，不改变账号 active/inactive 状态。
+	// auto：同步成功后按测试结果自动调度；paused：账号保持 active，但强制停止调度。
+	SchedulingPolicy string `gorm:"size:16;not null;default:'auto'" json:"scheduling_policy"`
+	TestEnabled      bool   `gorm:"default:false" json:"test_enabled"`
+	TestModel        string `gorm:"size:256;not null;default:''" json:"test_model,omitempty"`
+	// HealthCheckMode: inherit（继承同步分组）| disabled（本账号不参与健康保护）。
+	// HealthTestModel 留空时从目标账号当前模型列表中选择第一个模型。
+	HealthCheckMode string `gorm:"size:16;not null;default:'inherit'" json:"health_check_mode"`
+	HealthTestModel string `gorm:"size:256;not null;default:''" json:"health_test_model,omitempty"`
+	// ModelWhitelistJSON 为空数组表示跟随该账号上游探测到的全部模型。
+	ModelWhitelistJSON string    `gorm:"type:text;not null;default:'[]'" json:"-"`
+	CreatedAt          time.Time `json:"created_at"`
+	UpdatedAt          time.Time `json:"updated_at"`
 }
+
+const (
+	UpstreamSyncSchedulingAuto   = "auto"
+	UpstreamSyncSchedulingPaused = "paused"
+
+	UpstreamSyncHealthCheckInherit  = "inherit"
+	UpstreamSyncHealthCheckDisabled = "disabled"
+
+	UpstreamSyncHealthUnknown   = "unknown"
+	UpstreamSyncHealthHealthy   = "healthy"
+	UpstreamSyncHealthUnhealthy = "unhealthy"
+)
 
 func (UpstreamSyncAccount) TableName() string { return "upstream_sync_accounts" }
 
+// UpstreamSyncAccountHealth 是同步账号的最新健康判定。它与账号配置分表保存，
+// 使手动暂停、倍率保护和健康保护可以独立演进。
+type UpstreamSyncAccountHealth struct {
+	ID            uint   `gorm:"primaryKey" json:"id"`
+	SyncGroupID   uint   `gorm:"not null;index" json:"sync_group_id"`
+	SyncAccountID uint   `gorm:"not null;uniqueIndex" json:"sync_account_id"`
+	Status        string `gorm:"size:16;not null;default:'unknown';index" json:"status"`
+	Paused        bool   `gorm:"not null;default:false;index" json:"paused"`
+
+	FailureStreak int `gorm:"not null;default:0" json:"failure_streak"`
+	SuccessStreak int `gorm:"not null;default:0" json:"success_streak"`
+
+	LastCheckedAt           *time.Time `json:"last_checked_at,omitempty"`
+	LastHealthyAt           *time.Time `json:"last_healthy_at,omitempty"`
+	LastModel               string     `gorm:"size:256;not null;default:''" json:"last_model,omitempty"`
+	LastFirstTokenLatencyMS *int       `json:"last_first_token_latency_ms,omitempty"`
+	LastTotalLatencyMS      *int       `json:"last_total_latency_ms,omitempty"`
+	// LastCheckSource 标识本次判定来自真实模型探测还是源站状态页，防止把
+	// 上游报表延迟误解为本服务刚刚测得的首字延迟。
+	LastCheckSource         string     `gorm:"size:32;not null;default:''" json:"last_check_source,omitempty"`
+	LastUpstreamMonitorName string     `gorm:"size:256;not null;default:''" json:"last_upstream_monitor_name,omitempty"`
+	LastUpstreamCheckedAt   *time.Time `json:"last_upstream_checked_at,omitempty"`
+	LastError               string     `gorm:"type:text" json:"last_error,omitempty"`
+	SchedulingPending       bool       `gorm:"not null;default:false" json:"scheduling_pending"`
+	LastSchedulingError     string     `gorm:"type:text" json:"last_scheduling_error,omitempty"`
+	CreatedAt               time.Time  `json:"created_at"`
+	UpdatedAt               time.Time  `json:"updated_at"`
+}
+
+func (UpstreamSyncAccountHealth) TableName() string { return "upstream_sync_account_health" }
+
+// UpstreamSyncHealthLog 保存每次真实模型探测的原始结果，供诊断与审计使用。
+type UpstreamSyncHealthLog struct {
+	ID                  uint       `gorm:"primaryKey" json:"id"`
+	SyncGroupID         uint       `gorm:"not null;index" json:"sync_group_id"`
+	SyncAccountID       uint       `gorm:"not null;index" json:"sync_account_id"`
+	TargetID            uint       `gorm:"not null;index" json:"target_id"`
+	TargetAccountID     int64      `gorm:"not null;index" json:"target_account_id"`
+	Model               string     `gorm:"size:256;not null;default:''" json:"model,omitempty"`
+	CheckSource         string     `gorm:"size:32;not null;default:''" json:"check_source,omitempty"`
+	UpstreamMonitorName string     `gorm:"size:256;not null;default:''" json:"upstream_monitor_name,omitempty"`
+	UpstreamCheckedAt   *time.Time `json:"upstream_checked_at,omitempty"`
+	Success             bool       `gorm:"not null" json:"success"`
+	FirstTokenMS        *int       `json:"first_token_ms,omitempty"`
+	TotalLatencyMS      *int       `json:"total_latency_ms,omitempty"`
+	ErrorMessage        string     `gorm:"type:text" json:"error_message,omitempty"`
+	SchedulingChanged   bool       `gorm:"not null;default:false" json:"scheduling_changed"`
+	StartedAt           time.Time  `gorm:"not null;index" json:"started_at"`
+	FinishedAt          time.Time  `gorm:"not null" json:"finished_at"`
+	CreatedAt           time.Time  `json:"created_at"`
+}
+
+func (UpstreamSyncHealthLog) TableName() string { return "upstream_sync_health_logs" }
+
 // UpstreamSyncManagedAccount 记录同步账号在远端生成的两个对象映射，便于幂等更新和删除确认。
 type UpstreamSyncManagedAccount struct {
-	ID                 uint       `gorm:"primaryKey" json:"id"`
-	SyncGroupID        uint       `gorm:"not null;index" json:"sync_group_id"`
-	SyncAccountID      uint       `gorm:"not null;uniqueIndex" json:"sync_account_id"`
-	SourceAPIKeyID     int64      `gorm:"not null" json:"source_api_key_id"`
-	SourceAPIKeyName   string     `gorm:"size:256;not null" json:"source_api_key_name"`
-	TargetAccountID    int64      `gorm:"not null" json:"target_account_id"`
-	TargetAccountName  string     `gorm:"size:256;not null" json:"target_account_name"`
-	TargetGroupIDsJSON string     `gorm:"type:text;not null" json:"target_group_ids"`
-	LastAppliedAt      *time.Time `json:"last_applied_at,omitempty"`
-	CreatedAt          time.Time  `json:"created_at"`
-	UpdatedAt          time.Time  `json:"updated_at"`
+	ID            uint `gorm:"primaryKey" json:"id"`
+	SyncGroupID   uint `gorm:"not null;index" json:"sync_group_id"`
+	SyncAccountID uint `gorm:"not null;uniqueIndex" json:"sync_account_id"`
+	// SourceChannelID 让源 Key 在账号行或同步分组被删后仍可安全回收，避免
+	// 只剩一个失去分组的托管 Key 却再也找不到它的来源。
+	SourceChannelID    uint   `gorm:"not null;default:0;index" json:"source_channel_id"`
+	SourceAPIKeyID     int64  `gorm:"not null" json:"source_api_key_id"`
+	SourceAPIKeyName   string `gorm:"size:256;not null" json:"source_api_key_name"`
+	TargetAccountID    int64  `gorm:"not null" json:"target_account_id"`
+	TargetAccountName  string `gorm:"size:256;not null" json:"target_account_name"`
+	TargetGroupIDsJSON string `gorm:"type:text;not null" json:"target_group_ids"`
+	// AppliedModelWhitelistJSON 记录最后一次成功写入远端的账号白名单，用于识别配置变化。
+	AppliedModelWhitelistJSON string     `gorm:"type:text;not null;default:'[]'" json:"-"`
+	LastAppliedAt             *time.Time `json:"last_applied_at,omitempty"`
+	CreatedAt                 time.Time  `json:"created_at"`
+	UpdatedAt                 time.Time  `json:"updated_at"`
 }
 
 func (UpstreamSyncManagedAccount) TableName() string { return "upstream_sync_managed_accounts" }
@@ -430,18 +606,18 @@ const (
 	//   auto | openai_chat | openai_responses | anthropic
 	//   openai 为 openai_chat 的历史别名，读写时仍接受
 	GatewayUpstreamProtocolAuto            = "auto"
-	GatewayUpstreamProtocolOpenAI          = "openai"            // 兼容：等同 openai_chat
-	GatewayUpstreamProtocolOpenAIChat      = "openai_chat"       // /v1/chat/completions · messages
+	GatewayUpstreamProtocolOpenAI          = "openai"           // 兼容：等同 openai_chat
+	GatewayUpstreamProtocolOpenAIChat      = "openai_chat"      // /v1/chat/completions · messages
 	GatewayUpstreamProtocolOpenAIResponses = "openai_responses" // /v1/responses · input
-	GatewayUpstreamProtocolAnthropic       = "anthropic"         // /v1/messages
+	GatewayUpstreamProtocolAnthropic       = "anthropic"        // /v1/messages
 
 	// GatewayRoute 上游来源：监控渠道 vs 直连提供商（base+key）
 	GatewayRouteSourceMonitor  = "monitor"
 	GatewayRouteSourceProvider = "provider"
 
-	GatewayProviderAuthBearer = "bearer"
+	GatewayProviderAuthBearer  = "bearer"
 	GatewayProviderAuthXAPIKey = "x-api-key"
-	GatewayProviderAuthBoth   = "both"
+	GatewayProviderAuthBoth    = "both"
 
 	// 路由 User-Agent 策略（组级统一 UA + 路由三选一）：
 	//   passthrough — 透传客户端 UA（默认；模型测试/拉模型无客户端时不设 UA）
@@ -454,67 +630,76 @@ const (
 	GatewayRequestTypeUnknown = 0
 	GatewayRequestTypeSync    = 1
 	GatewayRequestTypeStream  = 2
+
+	// GatewayBillingModeToken 按实际 token 用量计费。
+	GatewayBillingModeToken = "token"
+	// GatewayBillingModePerRequest 按客户端成功请求固定金额计费。
+	GatewayBillingModePerRequest = "per_request"
 )
 
 // GatewayProvider 直连上游（Base URL + API Key），不登录、不监控余额。
 // 对齐 CLI Proxy openai-compatibility / api-key 形态，可与监控渠道在网关组内混用。
 // User-Agent 不在直连渠道配置：由网关组 + 路由 UA 策略统一决定。
 type GatewayProvider struct {
-	ID                  uint      `gorm:"primaryKey" json:"id"`
-	Name                string    `gorm:"size:128;not null;uniqueIndex" json:"name"`
-	BaseURL             string    `gorm:"size:512;not null" json:"base_url"`
-	APIKeyCipher        string    `gorm:"type:text;not null" json:"-"`
-	APIKeyHint          string    `gorm:"size:64;not null;default:''" json:"api_key_hint"`
-	UpstreamProtocol    string    `gorm:"size:16;not null;default:'auto'" json:"upstream_protocol"`
-	DefaultBillingRate  float64   `gorm:"not null;default:1" json:"default_billing_rate"`
-	AuthStyle           string    `gorm:"size:16;not null;default:'both'" json:"auth_style"`
-	Enabled             bool      `gorm:"not null;default:true;index" json:"enabled"`
+	ID                 uint    `gorm:"primaryKey" json:"id"`
+	Name               string  `gorm:"size:128;not null;uniqueIndex" json:"name"`
+	BaseURL            string  `gorm:"size:512;not null" json:"base_url"`
+	APIKeyCipher       string  `gorm:"type:text;not null" json:"-"`
+	APIKeyHint         string  `gorm:"size:64;not null;default:''" json:"api_key_hint"`
+	UpstreamProtocol   string  `gorm:"size:16;not null;default:'auto'" json:"upstream_protocol"`
+	DefaultBillingRate float64 `gorm:"not null;default:1" json:"default_billing_rate"`
+	AuthStyle          string  `gorm:"size:16;not null;default:'both'" json:"auth_style"`
+	Enabled            bool    `gorm:"not null;default:true;index" json:"enabled"`
 	// ProxyEnabled 与监控渠道一致：全局代理开启且本开关打开时，转发走系统代理配置。
-	ProxyEnabled        bool      `gorm:"not null;default:false" json:"proxy_enabled"`
-	ExtraHeadersJSON    string    `gorm:"type:text" json:"extra_headers,omitempty"`
-	Notes               string    `gorm:"size:512;not null;default:''" json:"notes,omitempty"`
-	CreatedAt           time.Time `json:"created_at"`
-	UpdatedAt           time.Time `json:"updated_at"`
+	ProxyEnabled     bool      `gorm:"not null;default:false" json:"proxy_enabled"`
+	ExtraHeadersJSON string    `gorm:"type:text" json:"extra_headers,omitempty"`
+	Notes            string    `gorm:"size:512;not null;default:''" json:"notes,omitempty"`
+	CreatedAt        time.Time `json:"created_at"`
+	UpdatedAt        time.Time `json:"updated_at"`
 }
 
 func (GatewayProvider) TableName() string { return "gateway_providers" }
 
 // GatewayGroup 是网关配置单元：路由、模型映射、模型列表归属组；组内可有多把密钥。
 type GatewayGroup struct {
-	ID                uint      `gorm:"primaryKey" json:"id"`
-	Name              string    `gorm:"size:128;not null;uniqueIndex" json:"name"`
-	Description       string    `gorm:"size:512;not null;default:''" json:"description,omitempty"`
+	ID          uint   `gorm:"primaryKey" json:"id"`
+	Name        string `gorm:"size:128;not null;uniqueIndex" json:"name"`
+	Description string `gorm:"size:512;not null;default:''" json:"description,omitempty"`
 	// Position 侧栏展示与管理端列表顺序（越小越靠前）；新建组追加到末尾。
-	Position          int       `gorm:"not null;default:0;index" json:"position"`
-	Status            string    `gorm:"size:16;not null;default:'active';index" json:"status"`
-	RateSortDirection string    `gorm:"size:16;not null;default:'asc'" json:"rate_sort_direction"`
+	Position          int    `gorm:"not null;default:0;index" json:"position"`
+	Status            string `gorm:"size:16;not null;default:'active';index" json:"status"`
+	RateSortDirection string `gorm:"size:16;not null;default:'asc'" json:"rate_sort_direction"`
 	// RateResortEnabled 渠道分组价格倍率重排：开启后，倍率扫描结束时按源分组实时倍率
 	// 重写路由 position 与 billing_rate_multiplier（对齐上游同步账号 Apply 逻辑）。
 	// 关闭时仅在保存路由 / 改排序方向时落库顺序；运行时仍按实时倍率 SortRoutes。
-	RateResortEnabled bool `gorm:"not null;default:false" json:"rate_resort_enabled"`
-	ModelMappingJSON  string    `gorm:"type:text" json:"model_mapping,omitempty"`
-	ModelsJSON        string    `gorm:"type:text" json:"models_json,omitempty"`
-	ModelsMode        string    `gorm:"size:16;not null;default:'auto'" json:"models_mode"`
+	RateResortEnabled bool   `gorm:"not null;default:false" json:"rate_resort_enabled"`
+	ModelMappingJSON  string `gorm:"type:text" json:"model_mapping,omitempty"`
+	ModelsJSON        string `gorm:"type:text" json:"models_json,omitempty"`
+	ModelsMode        string `gorm:"size:16;not null;default:'auto'" json:"models_mode"`
+	// BillingMode 是下游 Key 的扣费方式；旧数据缺列/空值按 token 处理。
+	BillingMode string `gorm:"size:16;not null;default:'token'" json:"billing_mode"`
+	// PerRequestPrice 仅在 billing_mode=per_request 时生效，单位为 USD/次。
+	PerRequestPrice float64 `gorm:"not null;default:0" json:"per_request_price"`
 	// 重试 / 顺延 / 冷却（组级策略）
 	// RetryEnabled=false：上游失败直接回显，不重试、不顺延
-	RetryEnabled      bool      `gorm:"not null;default:true" json:"retry_enabled"`
+	RetryEnabled bool `gorm:"not null;default:true" json:"retry_enabled"`
 	// 同一路由额外重试次数（不含首次；0=每条路由只打一次）
-	RetryCount        int       `gorm:"not null;default:0" json:"retry_count"`
+	RetryCount int `gorm:"not null;default:0" json:"retry_count"`
 	// 是否顺延到下一条路由
-	FailoverEnabled   bool      `gorm:"not null;default:true" json:"failover_enabled"`
+	FailoverEnabled bool `gorm:"not null;default:true" json:"failover_enabled"`
 	// 顺延次数：在首条路由耗尽后，最多再换几条路由
-	FailoverMax       int       `gorm:"not null;default:8" json:"failover_max"`
+	FailoverMax int `gorm:"not null;default:8" json:"failover_max"`
 	// FailoverOn4xx：是否将上游 4xx（含 400/401/403/404 等；429 始终可顺延）纳入重试/顺延。
 	// 默认 false：仅网络错误、429、5xx 会重试/顺延；其它 4xx 直接回显。
 	FailoverOn4xx bool `gorm:"not null;default:false" json:"failover_on_4xx"`
 	// 失败后临时冷却秒数（0=不冷却）；恢复后可再参与调度
-	CooldownSeconds    int       `gorm:"not null;default:30" json:"cooldown_seconds"`
+	CooldownSeconds int `gorm:"not null;default:30" json:"cooldown_seconds"`
 	// 首字/首字节超时（秒）：0=关闭；>0 时等待首字节超过该时间则主动断开并走重试/顺延。
 	// 可能造成上游已计费但客户端未收完，从而重复请求增加费用。
 	FirstTokenTimeoutSec int `gorm:"not null;default:0" json:"first_token_timeout_sec"`
 	// UserAgent 组级统一 User-Agent。路由 mode=group 时使用；留空表示组未配置。
 	// 不用 omitempty：空串也要返回，前端编辑回填才能区分「未配置」与「字段缺失」。
-	UserAgent string `gorm:"size:512;not null;default:''" json:"user_agent"`
+	UserAgent string    `gorm:"size:512;not null;default:''" json:"user_agent"`
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
 }
@@ -523,15 +708,19 @@ func (GatewayGroup) TableName() string { return "gateway_groups" }
 
 // GatewayKey 是客户端调用本服务 /v1/* 时使用的请求密钥（归属某个组）。
 type GatewayKey struct {
-	ID              uint       `gorm:"primaryKey" json:"id"`
-	GroupID         uint       `gorm:"not null;index;default:0" json:"group_id"`
-	Name            string     `gorm:"size:128;not null;uniqueIndex" json:"name"`
-	KeyHash         string     `gorm:"size:64;not null;uniqueIndex" json:"-"`
-	KeyPrefix       string     `gorm:"size:32;not null" json:"key_prefix"`
-	KeyCipher       string     `gorm:"type:text;not null" json:"-"`
-	Status          string     `gorm:"size:16;not null;default:'active';index" json:"status"`
-	Quota           float64    `gorm:"not null;default:0" json:"quota"`
-	QuotaUsed       float64    `gorm:"not null;default:0" json:"quota_used"`
+	ID        uint    `gorm:"primaryKey" json:"id"`
+	GroupID   uint    `gorm:"not null;index;default:0" json:"group_id"`
+	Name      string  `gorm:"size:128;not null;uniqueIndex" json:"name"`
+	KeyHash   string  `gorm:"size:64;not null;uniqueIndex" json:"-"`
+	KeyPrefix string  `gorm:"size:32;not null" json:"key_prefix"`
+	KeyCipher string  `gorm:"type:text;not null" json:"-"`
+	Status    string  `gorm:"size:16;not null;default:'active';index" json:"status"`
+	Quota     float64 `gorm:"not null;default:0" json:"quota"`
+	QuotaUsed float64 `gorm:"not null;default:0" json:"quota_used"`
+	// Concurrency is the maximum number of in-flight gateway inference
+	// requests for this key. 0 means unlimited. The runtime keeps a request
+	// slot for the full lifecycle of an SSE stream, including upstream drain.
+	Concurrency     int        `gorm:"not null;default:0" json:"concurrency"`
 	IPWhitelistJSON string     `gorm:"type:text" json:"ip_whitelist,omitempty"`
 	IPBlacklistJSON string     `gorm:"type:text" json:"ip_blacklist,omitempty"`
 	LastUsedAt      *time.Time `json:"last_used_at,omitempty"`
@@ -543,39 +732,42 @@ func (GatewayKey) TableName() string { return "gateway_keys" }
 
 // GatewayRoute 是网关组绑定的一条上游路由（监控渠道或直连 Provider）。
 type GatewayRoute struct {
-	ID                      uint       `gorm:"primaryKey" json:"id"`
-	GatewayGroupID          uint       `gorm:"not null;index;uniqueIndex:idx_gateway_route_group_pos" json:"gateway_group_id"`
-	Position                int        `gorm:"not null;default:0;uniqueIndex:idx_gateway_route_group_pos" json:"position"`
+	ID             uint `gorm:"primaryKey" json:"id"`
+	GatewayGroupID uint `gorm:"not null;index;uniqueIndex:idx_gateway_route_group_pos" json:"gateway_group_id"`
+	Position       int  `gorm:"not null;default:0;uniqueIndex:idx_gateway_route_group_pos" json:"position"`
 	// SourceKind: monitor | provider；空视为 monitor（兼容旧数据）
-	SourceKind              string     `gorm:"size:16;not null;default:'monitor';index" json:"source_kind"`
-	SourceChannelID         uint       `gorm:"not null;index;default:0" json:"source_channel_id"`
-	GatewayProviderID       uint       `gorm:"not null;index;default:0" json:"gateway_provider_id"`
-	SourceGroupID           *int64     `json:"source_group_id,omitempty"`
-	SourceGroupName         string     `gorm:"size:256;not null;default:''" json:"source_group_name,omitempty"`
-	Weight                  int        `gorm:"default:1" json:"weight"`
-	RateConvertMode         string     `gorm:"size:32;not null;default:'raw'" json:"rate_convert_mode"`
-	RateConvertValue        float64    `gorm:"default:1" json:"rate_convert_value"`
-	BillingRateMultiplier   float64    `gorm:"not null;default:1" json:"billing_rate_multiplier"`
-	Enabled                 bool       `gorm:"default:true" json:"enabled"`
-	ModelMappingJSON        string     `gorm:"type:text" json:"model_mapping,omitempty"`
-	UpstreamProtocol        string     `gorm:"size:16;not null;default:'auto'" json:"upstream_protocol"`
-	Concurrency             int        `gorm:"default:10" json:"concurrency"`
+	SourceKind            string  `gorm:"size:16;not null;default:'monitor';index" json:"source_kind"`
+	SourceChannelID       uint    `gorm:"not null;index;default:0" json:"source_channel_id"`
+	GatewayProviderID     uint    `gorm:"not null;index;default:0" json:"gateway_provider_id"`
+	SourceGroupID         *int64  `json:"source_group_id,omitempty"`
+	SourceGroupName       string  `gorm:"size:256;not null;default:''" json:"source_group_name,omitempty"`
+	Weight                int     `gorm:"default:1" json:"weight"`
+	RateConvertMode       string  `gorm:"size:32;not null;default:'raw'" json:"rate_convert_mode"`
+	RateConvertValue      float64 `gorm:"default:1" json:"rate_convert_value"`
+	BillingRateMultiplier float64 `gorm:"not null;default:1" json:"billing_rate_multiplier"`
+	Enabled               bool    `gorm:"default:true" json:"enabled"`
+	ModelMappingJSON      string  `gorm:"type:text" json:"model_mapping,omitempty"`
+	// ModelWhitelistJSON stores client-visible model IDs allowed on this route.
+	// An empty value means all models, preserving the behavior of existing routes.
+	ModelWhitelistJSON string `gorm:"type:text" json:"model_whitelist,omitempty"`
+	UpstreamProtocol   string `gorm:"size:16;not null;default:'auto'" json:"upstream_protocol"`
+	Concurrency        int    `gorm:"default:10" json:"concurrency"`
 	// UserAgentMode: passthrough | group | custom（见 GatewayUserAgentMode*）
-	UserAgentMode   string `gorm:"size:16;not null;default:'passthrough'" json:"user_agent_mode"`
+	UserAgentMode string `gorm:"size:16;not null;default:'passthrough'" json:"user_agent_mode"`
 	// UserAgentCustom 仅 mode=custom 时生效；转发/模型测试/拉模型共用。
 	// 不用 omitempty：空串也要返回，前端编辑回填才能区分。
-	UserAgentCustom string `gorm:"size:512;not null;default:''" json:"user_agent_custom"`
+	UserAgentCustom         string     `gorm:"size:512;not null;default:''" json:"user_agent_custom"`
 	SourceAPIKeyID          int64      `gorm:"not null;default:0" json:"source_api_key_id"`
 	SourceAPIKeyName        string     `gorm:"size:256;not null;default:''" json:"source_api_key_name"`
 	SourceAPIKeyCipher      string     `gorm:"type:text" json:"-"`
-	TempUnschedulableUntil     *time.Time `json:"temp_unschedulable_until,omitempty"`
-	TempUnschedulableReason    string     `gorm:"type:text" json:"temp_unschedulable_reason,omitempty"`
+	TempUnschedulableUntil  *time.Time `json:"temp_unschedulable_until,omitempty"`
+	TempUnschedulableReason string     `gorm:"type:text" json:"temp_unschedulable_reason,omitempty"`
 	// TempUnschedulableAt / TempUnschedulableRequestID：最近一次触发暂停的失败请求时间与网关 request_id
 	// （保留至手动清除、连续成功自动清除，或下次失败覆盖）
 	TempUnschedulableAt        *time.Time `json:"temp_unschedulable_at,omitempty"`
 	TempUnschedulableRequestID string     `gorm:"size:64;not null;default:''" json:"temp_unschedulable_request_id,omitempty"`
 	// RecoverSuccessStreak：失败残留信息存在期间的连续成功次数；达到阈值后自动清空错误展示
-	RecoverSuccessStreak int `gorm:"not null;default:0" json:"recover_success_streak,omitempty"`
+	RecoverSuccessStreak int       `gorm:"not null;default:0" json:"recover_success_streak,omitempty"`
 	CreatedAt            time.Time `json:"created_at"`
 	UpdatedAt            time.Time `json:"updated_at"`
 }
@@ -604,89 +796,96 @@ func (GatewayRoute) TableName() string { return "gateway_routes" }
 // GatewayUsageLog 记录每一次网关转发请求的用量与费用参考。
 // Source* 字段为请求当时的路由快照：路由保存会换 id 时，历史记录仍可展示上游密钥/源分组。
 type GatewayUsageLog struct {
-	ID                      uint      `gorm:"primaryKey" json:"id"`
-	GatewayGroupID          uint      `gorm:"not null;index;default:0" json:"gateway_group_id"`
-	GatewayKeyID            uint      `gorm:"not null;index" json:"gateway_key_id"`
-	RouteID                 uint      `gorm:"not null;index" json:"route_id"`
-	ChannelID               uint      `gorm:"not null;index;default:0" json:"channel_id"`
-	GatewayProviderID       uint      `gorm:"not null;index;default:0" json:"gateway_provider_id"`
+	ID                uint `gorm:"primaryKey" json:"id"`
+	GatewayGroupID    uint `gorm:"not null;index;default:0" json:"gateway_group_id"`
+	GatewayKeyID      uint `gorm:"not null;index" json:"gateway_key_id"`
+	RouteID           uint `gorm:"not null;index" json:"route_id"`
+	ChannelID         uint `gorm:"not null;index;default:0" json:"channel_id"`
+	GatewayProviderID uint `gorm:"not null;index;default:0" json:"gateway_provider_id"`
 	// 路由快照（写入时固化，不依赖 route 表存活）
-	ProviderName            string    `gorm:"size:128;not null;default:''" json:"provider_name,omitempty"`
-	SourceAPIKeyID          int64     `gorm:"not null;default:0" json:"source_api_key_id,omitempty"`
-	SourceAPIKeyName        string    `gorm:"size:256;not null;default:''" json:"source_api_key_name,omitempty"`
-	SourceGroupID           *int64    `json:"source_group_id,omitempty"`
-	SourceGroupName         string    `gorm:"size:256;not null;default:''" json:"source_group_name,omitempty"`
-	RequestID               string    `gorm:"size:64;not null;index" json:"request_id"`
+	ProviderName     string `gorm:"size:128;not null;default:''" json:"provider_name,omitempty"`
+	SourceAPIKeyID   int64  `gorm:"not null;default:0" json:"source_api_key_id,omitempty"`
+	SourceAPIKeyName string `gorm:"size:256;not null;default:''" json:"source_api_key_name,omitempty"`
+	SourceGroupID    *int64 `json:"source_group_id,omitempty"`
+	SourceGroupName  string `gorm:"size:256;not null;default:''" json:"source_group_name,omitempty"`
+	RequestID        string `gorm:"size:64;not null;index" json:"request_id"`
 	// 同一 RequestID 下的尝试序号（从 1 起）；用于使用记录关联
-	Attempt                 int       `gorm:"not null;default:1;index" json:"attempt"`
+	Attempt int `gorm:"not null;default:1;index" json:"attempt"`
 	// primary | retry | failover
-	AttemptKind             string    `gorm:"size:16;not null;default:'primary'" json:"attempt_kind,omitempty"`
+	AttemptKind string `gorm:"size:16;not null;default:'primary'" json:"attempt_kind,omitempty"`
 	// 本条失败后写入的冷却截止（若有），便于日志展示
-	CooldownUntil           *time.Time `json:"cooldown_until,omitempty"`
-	RequestedModel          string    `gorm:"size:256;not null;index" json:"requested_model"`
-	UpstreamModel           string    `gorm:"size:256" json:"upstream_model,omitempty"`
-	ModelMappingChain       string    `gorm:"size:512" json:"model_mapping_chain,omitempty"`
-	InboundEndpoint         string    `gorm:"size:128" json:"inbound_endpoint,omitempty"`
-	UpstreamEndpoint        string    `gorm:"size:128" json:"upstream_endpoint,omitempty"`
-	InboundProtocol         string    `gorm:"size:16" json:"inbound_protocol,omitempty"`
-	UpstreamProtocol        string    `gorm:"size:16" json:"upstream_protocol,omitempty"`
-	ProtocolConverted       bool      `gorm:"not null;default:false" json:"protocol_converted"`
-	RequestType             int       `gorm:"not null;default:0;index" json:"request_type"`
-	ServiceTier             string    `gorm:"size:64" json:"service_tier,omitempty"`
-	ReasoningEffort         string    `gorm:"size:32" json:"reasoning_effort,omitempty"`
-	BillingMode             string    `gorm:"size:32;not null;default:'token'" json:"billing_mode"`
+	CooldownUntil     *time.Time `json:"cooldown_until,omitempty"`
+	RequestedModel    string     `gorm:"size:256;not null;index" json:"requested_model"`
+	UpstreamModel     string     `gorm:"size:256" json:"upstream_model,omitempty"`
+	ModelMappingChain string     `gorm:"size:512" json:"model_mapping_chain,omitempty"`
+	InboundEndpoint   string     `gorm:"size:128" json:"inbound_endpoint,omitempty"`
+	UpstreamEndpoint  string     `gorm:"size:128" json:"upstream_endpoint,omitempty"`
+	InboundProtocol   string     `gorm:"size:16" json:"inbound_protocol,omitempty"`
+	UpstreamProtocol  string     `gorm:"size:16" json:"upstream_protocol,omitempty"`
+	ProtocolConverted bool       `gorm:"not null;default:false" json:"protocol_converted"`
+	RequestType       int        `gorm:"not null;default:0;index" json:"request_type"`
+	ServiceTier       string     `gorm:"size:64" json:"service_tier,omitempty"`
+	ReasoningEffort   string     `gorm:"size:32" json:"reasoning_effort,omitempty"`
+	BillingMode       string     `gorm:"size:32;not null;default:'token'" json:"billing_mode"`
 	// Token 互斥桶（对齐 sub2api）：
 	// InputTokens = 不含缓存的「新鲜输入」；CacheRead/Creation 单独计
-	InputTokens             int       `gorm:"not null;default:0" json:"input_tokens"`
-	OutputTokens            int       `gorm:"not null;default:0" json:"output_tokens"`
-	CacheCreationTokens     int       `gorm:"not null;default:0" json:"cache_creation_tokens"`
-	CacheReadTokens         int       `gorm:"not null;default:0" json:"cache_read_tokens"`
-	CacheCreation5mTokens   int       `gorm:"not null;default:0" json:"cache_creation_5m_tokens"`
-	CacheCreation1hTokens   int       `gorm:"not null;default:0" json:"cache_creation_1h_tokens"`
-	ImageOutputTokens       int       `gorm:"not null;default:0" json:"image_output_tokens"`
+	InputTokens           int `gorm:"not null;default:0" json:"input_tokens"`
+	OutputTokens          int `gorm:"not null;default:0" json:"output_tokens"`
+	CacheCreationTokens   int `gorm:"not null;default:0" json:"cache_creation_tokens"`
+	CacheReadTokens       int `gorm:"not null;default:0" json:"cache_read_tokens"`
+	CacheCreation5mTokens int `gorm:"not null;default:0" json:"cache_creation_5m_tokens"`
+	CacheCreation1hTokens int `gorm:"not null;default:0" json:"cache_creation_1h_tokens"`
+	ImageOutputTokens     int `gorm:"not null;default:0" json:"image_output_tokens"`
 	// 推理 token（completion_tokens_details.reasoning_tokens），展示用，费用含在 output 单价内
-	ReasoningTokens         int       `gorm:"not null;default:0" json:"reasoning_tokens"`
-	InputCost               float64   `gorm:"not null;default:0" json:"input_cost"`
-	OutputCost              float64   `gorm:"not null;default:0" json:"output_cost"`
-	CacheCreationCost       float64   `gorm:"not null;default:0" json:"cache_creation_cost"`
-	CacheReadCost           float64   `gorm:"not null;default:0" json:"cache_read_cost"`
-	ImageOutputCost         float64   `gorm:"not null;default:0" json:"image_output_cost"`
-	TotalCost               float64   `gorm:"not null;default:0" json:"total_cost"`
-	ActualCost              float64   `gorm:"not null;default:0" json:"actual_cost"`
-	AccountStatsCost        float64   `gorm:"not null;default:0" json:"account_stats_cost"`
-	RateMultiplier          float64   `gorm:"not null;default:1" json:"rate_multiplier"`
-	BillingRateMultiplier   float64   `gorm:"not null;default:1" json:"billing_rate_multiplier"`
-	AccountRateMultiplier   float64   `gorm:"not null;default:1" json:"account_rate_multiplier"`
-	Stream                  bool      `gorm:"not null;default:false" json:"stream"`
-	StatusCode              int       `gorm:"not null;default:0" json:"status_code"`
-	Success                 bool      `gorm:"not null;default:false;index" json:"success"`
+	ReasoningTokens       int     `gorm:"not null;default:0" json:"reasoning_tokens"`
+	InputCost             float64 `gorm:"not null;default:0" json:"input_cost"`
+	OutputCost            float64 `gorm:"not null;default:0" json:"output_cost"`
+	CacheCreationCost     float64 `gorm:"not null;default:0" json:"cache_creation_cost"`
+	CacheReadCost         float64 `gorm:"not null;default:0" json:"cache_read_cost"`
+	ImageOutputCost       float64 `gorm:"not null;default:0" json:"image_output_cost"`
+	TotalCost             float64 `gorm:"not null;default:0" json:"total_cost"`
+	ActualCost            float64 `gorm:"not null;default:0" json:"actual_cost"`
+	AccountStatsCost      float64 `gorm:"not null;default:0" json:"account_stats_cost"`
+	RateMultiplier        float64 `gorm:"not null;default:1" json:"rate_multiplier"`
+	BillingRateMultiplier float64 `gorm:"not null;default:1" json:"billing_rate_multiplier"`
+	AccountRateMultiplier float64 `gorm:"not null;default:1" json:"account_rate_multiplier"`
+	Stream                bool    `gorm:"not null;default:false" json:"stream"`
+	StatusCode            int     `gorm:"not null;default:0" json:"status_code"`
+	Success               bool    `gorm:"not null;default:false;index" json:"success"`
 	// ErrorMessage 短摘要（列表/告警）；ErrorDetail / UpstreamErrorBody 供 debug 追踪
-	ErrorMessage            string    `gorm:"type:text" json:"error_message,omitempty"`
-	ErrorType               string    `gorm:"size:32;not null;default:'';index" json:"error_type,omitempty"` // transport|http|config|internal
-	ErrorDetail             string    `gorm:"type:text" json:"error_detail,omitempty"`
-	UpstreamURL             string    `gorm:"size:512" json:"upstream_url,omitempty"`
-	UpstreamErrorBody       string    `gorm:"type:text" json:"upstream_error_body,omitempty"`
-	UpstreamErrorHeaders    string    `gorm:"type:text" json:"upstream_error_headers,omitempty"`
-	DurationMS              int64     `gorm:"not null;default:0" json:"duration_ms"`
-	FirstTokenMS            *int64    `json:"first_token_ms,omitempty"`
-	IPAddress               string    `gorm:"size:64" json:"ip_address,omitempty"`
-	UserAgent               string    `gorm:"size:512" json:"user_agent,omitempty"`
-	CreatedAt               time.Time `gorm:"not null;index" json:"created_at"`
+	ErrorMessage         string    `gorm:"type:text" json:"error_message,omitempty"`
+	ErrorType            string    `gorm:"size:32;not null;default:'';index" json:"error_type,omitempty"` // transport|http|config|internal
+	ErrorDetail          string    `gorm:"type:text" json:"error_detail,omitempty"`
+	UpstreamURL          string    `gorm:"size:512" json:"upstream_url,omitempty"`
+	UpstreamErrorBody    string    `gorm:"type:text" json:"upstream_error_body,omitempty"`
+	UpstreamErrorHeaders string    `gorm:"type:text" json:"upstream_error_headers,omitempty"`
+	DurationMS           int64     `gorm:"not null;default:0" json:"duration_ms"`
+	FirstTokenMS         *int64    `json:"first_token_ms,omitempty"`
+	IPAddress            string    `gorm:"size:64" json:"ip_address,omitempty"`
+	UserAgent            string    `gorm:"size:512" json:"user_agent,omitempty"`
+	CreatedAt            time.Time `gorm:"not null;index" json:"created_at"`
 }
 
 func (GatewayUsageLog) TableName() string { return "gateway_usage_logs" }
 
-// ModelPriceOverride 覆盖内置模型单价（per-token，USD）。
+// ModelPriceOverride 覆盖内置模型单价。
+//
+// 价格数值始终按「每 token」保存。Currency 只用于说明录入来源；网关计费
+// 当前按 1 CNY = 1 USD 的内部数值约定运行，因此 CNY_EQ_USD 不会触发汇率换算。
+// TiersJSON / PeakWindowsJSON 是可选的 JSON 配置，空值与 "[]" 均表示不启用。
 type ModelPriceOverride struct {
-	ID                           uint      `gorm:"primaryKey" json:"id"`
-	ModelName                    string    `gorm:"size:256;not null;uniqueIndex" json:"model_name"`
-	InputPricePerToken           float64   `gorm:"not null;default:0" json:"input_price_per_token"`
-	OutputPricePerToken          float64   `gorm:"not null;default:0" json:"output_price_per_token"`
-	CacheCreationPricePerToken   float64   `gorm:"not null;default:0" json:"cache_creation_price_per_token"`
-	CacheReadPricePerToken       float64   `gorm:"not null;default:0" json:"cache_read_price_per_token"`
-	Enabled                      bool      `gorm:"default:true" json:"enabled"`
-	CreatedAt                    time.Time `json:"created_at"`
-	UpdatedAt                    time.Time `json:"updated_at"`
+	ID                         uint      `gorm:"primaryKey" json:"id"`
+	ModelName                  string    `gorm:"size:256;not null;uniqueIndex" json:"model_name"`
+	InputPricePerToken         float64   `gorm:"not null;default:0" json:"input_price_per_token"`
+	OutputPricePerToken        float64   `gorm:"not null;default:0" json:"output_price_per_token"`
+	CacheCreationPricePerToken float64   `gorm:"not null;default:0" json:"cache_creation_price_per_token"`
+	CacheReadPricePerToken     float64   `gorm:"not null;default:0" json:"cache_read_price_per_token"`
+	Currency                   string    `gorm:"size:16;not null;default:'USD'" json:"currency"`
+	TiersJSON                  string    `gorm:"type:text;not null;default:'[]'" json:"tiers_json,omitempty"`
+	PeakWindowsJSON            string    `gorm:"type:text;not null;default:'[]'" json:"peak_windows_json,omitempty"`
+	Enabled                    bool      `gorm:"default:true" json:"enabled"`
+	CreatedAt                  time.Time `json:"created_at"`
+	UpdatedAt                  time.Time `json:"updated_at"`
 }
 
 func (ModelPriceOverride) TableName() string { return "model_price_overrides" }

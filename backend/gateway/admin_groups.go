@@ -25,6 +25,13 @@ func (a *AdminService) CreateGroup(in CreateGroupInput) (*storage.GatewayGroup, 
 	if mode != storage.GatewayModelsModeManual && mode != storage.GatewayModelsModeHybrid {
 		mode = storage.GatewayModelsModeAuto
 	}
+	billingMode, err := parseBillingMode(in.BillingMode)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateGroupBilling(billingMode, in.PerRequestPrice); err != nil {
+		return nil, err
+	}
 	retryEnabled := true
 	if in.RetryEnabled != nil {
 		retryEnabled = *in.RetryEnabled
@@ -71,6 +78,8 @@ func (a *AdminService) CreateGroup(in CreateGroupInput) (*storage.GatewayGroup, 
 		ModelMappingJSON:     strings.TrimSpace(in.ModelMappingJSON),
 		ModelsJSON:           strings.TrimSpace(in.ModelsJSON),
 		ModelsMode:           mode,
+		BillingMode:          string(billingMode),
+		PerRequestPrice:      in.PerRequestPrice,
 		RetryEnabled:         retryEnabled,
 		RetryCount:           retryCount,
 		FailoverEnabled:      failoverEnabled,
@@ -137,6 +146,24 @@ func (a *AdminService) UpdateGroup(id uint, in UpdateGroupInput) (*storage.Gatew
 		}
 		item.ModelsMode = mode
 	}
+	// 计费策略属于组级配置：按次价格是下游最终 USD 售价，不随路由倍率变化。
+	billingMode := normalizeBillingMode(item.BillingMode)
+	perRequestPrice := item.PerRequestPrice
+	if in.BillingMode != nil {
+		parsed, err := parseBillingMode(*in.BillingMode)
+		if err != nil {
+			return nil, err
+		}
+		billingMode = parsed
+	}
+	if in.PerRequestPrice != nil {
+		perRequestPrice = *in.PerRequestPrice
+	}
+	if err := validateGroupBilling(billingMode, perRequestPrice); err != nil {
+		return nil, err
+	}
+	item.BillingMode = string(billingMode)
+	item.PerRequestPrice = perRequestPrice
 	if in.RetryEnabled != nil {
 		item.RetryEnabled = *in.RetryEnabled
 	}

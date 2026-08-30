@@ -574,7 +574,8 @@ func (r *GatewayUsageLogs) CountBefore(before time.Time) (int64, error) {
 	var n int64
 	q := r.db.Model(&GatewayUsageLog{})
 	if isSQLite(r.db) {
-		q = q.Where("CAST(strftime('%s', created_at) AS INTEGER) < ?", before.Unix())
+		// 裸列比较可走索引；旧的「秒取整后 <」等价于 < floor(before)（见 sqliteTimeFloor）
+		q = q.Where("created_at < ?", sqliteTimeFloor(before))
 	} else {
 		q = q.Where("created_at < ?", before)
 	}
@@ -596,7 +597,8 @@ func (r *GatewayUsageLogs) DeleteBefore(before time.Time) (int64, error) {
 	}
 	q := r.db.Model(&GatewayUsageLog{})
 	if isSQLite(r.db) {
-		q = q.Where("CAST(strftime('%s', created_at) AS INTEGER) < ?", before.Unix())
+		// 裸列比较可走索引；旧的「秒取整后 <」等价于 < floor(before)（见 sqliteTimeFloor）
+		q = q.Where("created_at < ?", sqliteTimeFloor(before))
 	} else {
 		q = q.Where("created_at < ?", before)
 	}
@@ -729,39 +731,48 @@ func (r *GatewayUsageLogs) applyFilters(db *gorm.DB, q GatewayUsageQuery) *gorm.
 	case "client", "client_disconnect", "disconnect":
 		// 流式 commit 后客户端主动断开（新旧 success 取值都覆盖）
 		db = db.Where("error_type = ?", "client")
+	// multi* 内层子查询同样下推时间过滤，避免每次 count/sum/翻页都对全表 GROUP BY。
+	// 边界语义：同一请求的多次尝试可能横跨窗口边缘，此时只按窗口内的行判定是否 multi*，
+	// 跨界链路可能不再被识别（可接受：外层本就只展示窗口内的行）。
 	case "multi", "retry", "failover", "chain":
 		// 含重试/顺延：返回整条链路的所有 attempt 行，便于前端「查看全部 N 次尝试」
+		innerCond, innerArgs := usageInnerTimeCond(db, q)
 		db = db.Where(
 			`request_id != '' AND request_id IN (
 				SELECT request_id FROM gateway_usage_logs
-				WHERE request_id != '' AND request_id IS NOT NULL
+				WHERE request_id != '' AND request_id IS NOT NULL`+innerCond+`
 				GROUP BY request_id
 				HAVING COUNT(*) > 1 OR MAX(attempt) > 1
 					OR SUM(CASE WHEN attempt_kind IN ('retry','failover') THEN 1 ELSE 0 END) > 0
 			)`,
+			innerArgs...,
 		)
 	case "multi_success", "failover_success", "chain_success":
 		// 最终成功且链路有多次尝试（展示上即「成功 2/2 · 顺延」一类）
+		innerCond, innerArgs := usageInnerTimeCond(db, q)
 		db = db.Where(
 			`request_id != '' AND request_id IN (
 				SELECT request_id FROM gateway_usage_logs
-				WHERE request_id != '' AND request_id IS NOT NULL
+				WHERE request_id != '' AND request_id IS NOT NULL`+innerCond+`
 				GROUP BY request_id
 				HAVING (COUNT(*) > 1 OR MAX(attempt) > 1
 					OR SUM(CASE WHEN attempt_kind IN ('retry','failover') THEN 1 ELSE 0 END) > 0)
 					AND SUM(CASE WHEN success = 1 OR success = true THEN 1 ELSE 0 END) > 0
 			)`,
+			innerArgs...,
 		)
 	case "multi_fail", "chain_fail":
+		innerCond, innerArgs := usageInnerTimeCond(db, q)
 		db = db.Where(
 			`request_id != '' AND request_id IN (
 				SELECT request_id FROM gateway_usage_logs
-				WHERE request_id != '' AND request_id IS NOT NULL
+				WHERE request_id != '' AND request_id IS NOT NULL`+innerCond+`
 				GROUP BY request_id
 				HAVING (COUNT(*) > 1 OR MAX(attempt) > 1
 					OR SUM(CASE WHEN attempt_kind IN ('retry','failover') THEN 1 ELSE 0 END) > 0)
 					AND SUM(CASE WHEN success = 1 OR success = true THEN 1 ELSE 0 END) = 0
 			)`,
+			innerArgs...,
 		)
 	default:
 		// all 或空：兼容旧 SuccessOnly
@@ -771,18 +782,19 @@ func (r *GatewayUsageLogs) applyFilters(db *gorm.DB, q GatewayUsageQuery) *gorm.
 	}
 	// 时间过滤：SQLite 存的是带时区的文本（如 "2026-07-14 18:40:18+08:00"），
 	// 若直接与 RFC3339（含 T 的 ISO）字符串比较会得到 0 行（"近1小时"失效）。
-	// 统一用 unix 秒比较。注意：strftime('%s', …) 返回 TEXT，
-	// 与整数绑定参数比较在 SQLite 下会得到 0 行，必须 CAST 成 INTEGER。
+	// 旧实现统一转 unix 秒比较，但 strftime 套在 created_at 上导致索引失效、每次全表扫；
+	// 现改为把「参数」规范成与存储格式同偏移的整秒时间（见 sqliteTimeFloor），
+	// 列保持裸列直接比较，可走 created_at 索引，且与旧的按秒取整语义逐行等价。
 	if q.From != nil {
 		if isSQLite(db) {
-			db = db.Where("CAST(strftime('%s', created_at) AS INTEGER) >= ?", q.From.Unix())
+			db = db.Where("created_at >= ?", sqliteTimeFloor(*q.From))
 		} else {
 			db = db.Where("created_at >= ?", *q.From)
 		}
 	}
 	if q.To != nil {
 		if isSQLite(db) {
-			db = db.Where("CAST(strftime('%s', created_at) AS INTEGER) <= ?", q.To.Unix())
+			db = db.Where("created_at < ?", sqliteTimeUpper(*q.To))
 		} else {
 			db = db.Where("created_at <= ?", *q.To)
 		}
@@ -795,6 +807,52 @@ func isSQLite(db *gorm.DB) bool {
 		return false
 	}
 	return strings.EqualFold(db.Dialector.Name(), "sqlite")
+}
+
+// sqliteTimeFloor 把时间参数规范成「本地时区 + 整秒」，供 created_at 直接比较。
+//
+// glebarez 驱动把 time.Time 写成带偏移的文本（如 "2026-07-14 18:40:18.123456789+08:00"，
+// 偏移取值自身时区；本项目所有写入都用 time.Now()，即服务器本地时区），文本字典序
+// 与时间序一致的前提是两侧偏移相同，因此绑定前必须先 In(time.Local)。
+// 同时截断到整秒，与旧谓词 CAST(strftime('%s', created_at) AS INTEGER)（按秒取整）
+// 逐行等价：floor(row) >= N ⟺ row >= N（N 为整秒）。
+// 相比旧写法，列上不再套函数，查询计划从全索引 SCAN 变为范围 SEARCH（可走索引）。
+// 与旧谓词的唯一差异：SQLite 解析小数秒仅毫秒精度且四舍五入，旧写法会把贴界 <1ms
+// 的行舍入进下一秒；文本比较按纳秒精确，行留在真实所属的秒内（属精度修正）。
+// 注意：若历史数据写入时的时区偏移与当前不同（如迁移服务器时区、夏令时切换），
+// 文本比较在窗口边界附近可能有最多一个偏移差的出入；固定偏移时区（Asia/Shanghai 等）无此问题。
+func sqliteTimeFloor(t time.Time) time.Time {
+	return t.In(time.Local).Truncate(time.Second)
+}
+
+// sqliteTimeUpper 上界参数：旧谓词「秒取整后 <= N」等价于「< N+1 秒」，配合 < 使用。
+func sqliteTimeUpper(t time.Time) time.Time {
+	return sqliteTimeFloor(t).Add(time.Second)
+}
+
+// usageInnerTimeCond 为 result=multi* 内层 request_id 子查询生成时间过滤（与外层同形、可走索引）。
+// 返回追加在 WHERE 之后的 " AND …" 片段及其绑定参数。
+func usageInnerTimeCond(db *gorm.DB, q GatewayUsageQuery) (string, []any) {
+	cond := ""
+	args := make([]any, 0, 2)
+	if q.From != nil {
+		cond += " AND created_at >= ?"
+		if isSQLite(db) {
+			args = append(args, sqliteTimeFloor(*q.From))
+		} else {
+			args = append(args, *q.From)
+		}
+	}
+	if q.To != nil {
+		if isSQLite(db) {
+			cond += " AND created_at < ?"
+			args = append(args, sqliteTimeUpper(*q.To))
+		} else {
+			cond += " AND created_at <= ?"
+			args = append(args, *q.To)
+		}
+	}
+	return cond, args
 }
 
 // List 分页列表。
@@ -1099,6 +1157,282 @@ func (r *GatewayUsageLogs) Stats(q GatewayUsageQuery) (*GatewayUsageStats, error
 		TPM:                      tpm,
 		Endpoints:                endpoints,
 	}, nil
+}
+
+// GatewayPortalUsageSummary 是 API Key 持有者可见的脱敏汇总。
+// 它刻意不包含路由、上游、IP、User-Agent 或错误详情等内部运维字段。
+type GatewayPortalUsageSummary struct {
+	TotalRequests      int64   `json:"total_requests"`
+	Last24hRequests    int64   `json:"last_24h_requests"`
+	SuccessCount       int64   `json:"success_count"`
+	ErrorCount         int64   `json:"error_count"`
+	TotalInputTokens   int64   `json:"total_input_tokens"`
+	TotalOutputTokens  int64   `json:"total_output_tokens"`
+	TotalActualCostUSD float64 `json:"total_actual_cost_usd"`
+	AverageDurationMS  float64 `json:"average_duration_ms"`
+}
+
+// GatewayPortalUsageModel 是按请求模型聚合的脱敏用量。
+type GatewayPortalUsageModel struct {
+	Model             string  `json:"model"`
+	Requests          int64   `json:"requests"`
+	SuccessCount      int64   `json:"success_count"`
+	ErrorCount        int64   `json:"error_count"`
+	InputTokens       int64   `json:"input_tokens"`
+	OutputTokens      int64   `json:"output_tokens"`
+	ActualCostUSD     float64 `json:"actual_cost_usd"`
+	AverageDurationMS float64 `json:"average_duration_ms"`
+}
+
+// GatewayPortalUsageDay 是按自然日聚合的脱敏用量。Day 使用数据库 DATE(created_at)
+// 的 ISO 日期字符串，供前端趋势展示，不暴露精确请求时间。
+type GatewayPortalUsageDay struct {
+	Day           string  `json:"day"`
+	Requests      int64   `json:"requests"`
+	SuccessCount  int64   `json:"success_count"`
+	InputTokens   int64   `json:"input_tokens"`
+	OutputTokens  int64   `json:"output_tokens"`
+	ActualCostUSD float64 `json:"actual_cost_usd"`
+}
+
+// GatewayPortalUsageRecord 是近期调用的最小必要字段集合。
+// 禁止直接向门户返回 GatewayUsageLog：后者含上游 URL、路由、错误正文和客户端指纹。
+type GatewayPortalUsageRecord struct {
+	Model         string    `json:"model"`
+	InputTokens   int       `json:"input_tokens"`
+	OutputTokens  int       `json:"output_tokens"`
+	ActualCostUSD float64   `json:"actual_cost_usd"`
+	DurationMS    int64     `json:"duration_ms"`
+	Success       bool      `json:"success"`
+	StatusCode    int       `json:"status_code"`
+	CreatedAt     time.Time `json:"created_at"`
+}
+
+// GatewayPortalUsage 是一把 API Key 的公开门户只读数据。
+type GatewayPortalUsage struct {
+	Summary GatewayPortalUsageSummary  `json:"summary"`
+	Models  []GatewayPortalUsageModel  `json:"models"`
+	Days    []GatewayPortalUsageDay    `json:"days"`
+	Recent  []GatewayPortalUsageRecord `json:"recent"`
+}
+
+// PortalUsage 查询单一 API Key 的安全展示数据。from/to 都由调用者控制并在网关层限幅；
+// 这里仍只接受 keyID，防止上层遗漏多租户隔离条件。
+func (r *GatewayUsageLogs) PortalUsage(keyID uint, from, to time.Time, recentLimit int) (*GatewayPortalUsage, error) {
+	if keyID == 0 {
+		return nil, fmt.Errorf("gateway key id required")
+	}
+	if recentLimit <= 0 {
+		recentLimit = 50
+	}
+	if recentLimit > 100 {
+		recentLimit = 100
+	}
+	q := GatewayUsageQuery{GatewayKeyID: keyID, From: &from, To: &to}
+	base := r.applyFilters(r.db.Model(&GatewayUsageLog{}), q)
+
+	type summaryRow struct {
+		TotalRequests      int64
+		SuccessCount       int64
+		ErrorCount         int64
+		TotalInputTokens   int64
+		TotalOutputTokens  int64
+		TotalActualCostUSD float64
+		AverageDurationMS  float64
+	}
+	var summary summaryRow
+	if err := base.Session(&gorm.Session{}).Select(`
+		COUNT(*) as total_requests,
+		COALESCE(SUM(CASE WHEN success THEN 1 ELSE 0 END),0) as success_count,
+		COALESCE(SUM(CASE WHEN success THEN 0 ELSE 1 END),0) as error_count,
+		COALESCE(SUM(input_tokens),0) as total_input_tokens,
+		COALESCE(SUM(output_tokens),0) as total_output_tokens,
+		COALESCE(SUM(actual_cost),0) as total_actual_cost_usd,
+		COALESCE(AVG(duration_ms),0) as average_duration_ms
+	`).Scan(&summary).Error; err != nil {
+		return nil, err
+	}
+
+	// Keep the rolling 24-hour count separate from the portal's 90-day summary.
+	// Reusing summary.TotalRequests here would make the label on the public page
+	// misleading, especially when a key has older retained usage.
+	last24hFrom := to.Add(-24 * time.Hour)
+	var last24hRequests int64
+	if err := r.applyFilters(r.db.Model(&GatewayUsageLog{}), GatewayUsageQuery{
+		GatewayKeyID: keyID,
+		From:         &last24hFrom,
+		To:           &to,
+	}).Count(&last24hRequests).Error; err != nil {
+		return nil, err
+	}
+
+	type modelRow struct {
+		Model             string
+		Requests          int64
+		SuccessCount      int64
+		ErrorCount        int64
+		InputTokens       int64
+		OutputTokens      int64
+		ActualCostUSD     float64
+		AverageDurationMS float64
+	}
+	var modelRows []modelRow
+	if err := r.applyFilters(r.db.Model(&GatewayUsageLog{}), q).Session(&gorm.Session{}).
+		Select(`
+			requested_model as model,
+			COUNT(*) as requests,
+			COALESCE(SUM(CASE WHEN success THEN 1 ELSE 0 END),0) as success_count,
+			COALESCE(SUM(CASE WHEN success THEN 0 ELSE 1 END),0) as error_count,
+			COALESCE(SUM(input_tokens),0) as input_tokens,
+			COALESCE(SUM(output_tokens),0) as output_tokens,
+			COALESCE(SUM(actual_cost),0) as actual_cost_usd,
+			COALESCE(AVG(duration_ms),0) as average_duration_ms
+		`).
+		Where("requested_model IS NOT NULL AND requested_model != ''").
+		Group("requested_model").Order("requests DESC, requested_model ASC").Limit(200).
+		Scan(&modelRows).Error; err != nil {
+		return nil, err
+	}
+	models := make([]GatewayPortalUsageModel, 0, len(modelRows))
+	for _, row := range modelRows {
+		models = append(models, GatewayPortalUsageModel{
+			Model: row.Model, Requests: row.Requests, SuccessCount: row.SuccessCount,
+			ErrorCount: row.ErrorCount, InputTokens: row.InputTokens, OutputTokens: row.OutputTokens,
+			ActualCostUSD: row.ActualCostUSD, AverageDurationMS: row.AverageDurationMS,
+		})
+	}
+
+	type dayRow struct {
+		Day           string
+		Requests      int64
+		SuccessCount  int64
+		InputTokens   int64
+		OutputTokens  int64
+		ActualCostUSD float64
+	}
+	var dayRows []dayRow
+	if err := r.applyFilters(r.db.Model(&GatewayUsageLog{}), q).Session(&gorm.Session{}).
+		Select(`
+			DATE(created_at) as day,
+			COUNT(*) as requests,
+			COALESCE(SUM(CASE WHEN success THEN 1 ELSE 0 END),0) as success_count,
+			COALESCE(SUM(input_tokens),0) as input_tokens,
+			COALESCE(SUM(output_tokens),0) as output_tokens,
+			COALESCE(SUM(actual_cost),0) as actual_cost_usd
+		`).
+		Group("DATE(created_at)").Order("day DESC").Limit(90).
+		Scan(&dayRows).Error; err != nil {
+		return nil, err
+	}
+	days := make([]GatewayPortalUsageDay, 0, len(dayRows))
+	for _, row := range dayRows {
+		days = append(days, GatewayPortalUsageDay{
+			Day: row.Day, Requests: row.Requests, SuccessCount: row.SuccessCount,
+			InputTokens: row.InputTokens, OutputTokens: row.OutputTokens, ActualCostUSD: row.ActualCostUSD,
+		})
+	}
+
+	var recentRows []GatewayUsageLog
+	if err := r.applyFilters(r.db.Model(&GatewayUsageLog{}), q).Session(&gorm.Session{}).
+		Select("requested_model", "input_tokens", "output_tokens", "actual_cost", "duration_ms", "success", "status_code", "created_at").
+		Order("created_at DESC, id DESC").Limit(recentLimit).Find(&recentRows).Error; err != nil {
+		return nil, err
+	}
+	recent := make([]GatewayPortalUsageRecord, 0, len(recentRows))
+	for _, row := range recentRows {
+		recent = append(recent, GatewayPortalUsageRecord{
+			Model: row.RequestedModel, InputTokens: row.InputTokens, OutputTokens: row.OutputTokens,
+			ActualCostUSD: row.ActualCost, DurationMS: row.DurationMS, Success: row.Success,
+			StatusCode: row.StatusCode, CreatedAt: row.CreatedAt,
+		})
+	}
+
+	return &GatewayPortalUsage{
+		Summary: GatewayPortalUsageSummary{
+			TotalRequests: summary.TotalRequests, Last24hRequests: last24hRequests,
+			SuccessCount: summary.SuccessCount, ErrorCount: summary.ErrorCount,
+			TotalInputTokens: summary.TotalInputTokens, TotalOutputTokens: summary.TotalOutputTokens,
+			TotalActualCostUSD: summary.TotalActualCostUSD, AverageDurationMS: summary.AverageDurationMS,
+		},
+		Models: models, Days: days, Recent: recent,
+	}, nil
+}
+
+// GatewayPublicModelHealth 是匿名状态页使用的聚合健康快照。
+// FailureCount 只统计上游/网络类失败（0、429、5xx），用户自身 4xx 请求不应把模型标红。
+type GatewayPublicModelHealth struct {
+	Model             string
+	SuccessCount      int64
+	FailureCount      int64
+	AverageDurationMS float64
+	LastObservedAt    time.Time
+}
+
+// PublicModelHealth 对配置白名单内的模型做被动健康聚合；不发任何探测请求。
+func (r *GatewayUsageLogs) PublicModelHealth(models []string, since time.Time) ([]GatewayPublicModelHealth, error) {
+	if len(models) == 0 {
+		return []GatewayPublicModelHealth{}, nil
+	}
+	type row struct {
+		Model             string
+		SuccessCount      int64
+		FailureCount      int64
+		AverageDurationMS float64
+		// SQLite 对 MAX(created_at) 返回 TEXT，不能直接 Scan 到 time.Time；
+		// 先按字符串读取并在下方兼容 SQLite/MySQL 的常见格式解析。
+		LastObservedAtRaw string `gorm:"column:last_observed_at_raw"`
+	}
+	var rows []row
+	if err := r.db.Model(&GatewayUsageLog{}).Session(&gorm.Session{}).
+		Select(`
+			requested_model as model,
+			COALESCE(SUM(CASE WHEN success THEN 1 ELSE 0 END),0) as success_count,
+			COALESCE(SUM(CASE WHEN success = false AND (status_code = 0 OR status_code = 429 OR status_code >= 500) THEN 1 ELSE 0 END),0) as failure_count,
+			COALESCE(AVG(CASE WHEN success THEN duration_ms ELSE NULL END),0) as average_duration_ms,
+			MAX(created_at) as last_observed_at_raw
+		`).
+		Where("requested_model IN ?", models).
+		Where("created_at >= ?", sqliteTimeFloor(since)).
+		Group("requested_model").
+		Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	out := make([]GatewayPublicModelHealth, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, GatewayPublicModelHealth{
+			Model: row.Model, SuccessCount: row.SuccessCount, FailureCount: row.FailureCount,
+			AverageDurationMS: row.AverageDurationMS, LastObservedAt: parseGatewayUsageAggregateTime(row.LastObservedAtRaw),
+		})
+	}
+	return out, nil
+}
+
+// parseGatewayUsageAggregateTime 兼容 SQLite 聚合返回的带偏移文本，以及 MySQL 常见 DATETIME 文本。
+// 解析失败时返回零值；调用方会保守地把模型展示为“状态待确认”，而不是错误地标绿。
+func parseGatewayUsageAggregateTime(raw string) time.Time {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return time.Time{}
+	}
+	for _, layout := range []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02 15:04:05.999999999-07:00",
+		"2006-01-02 15:04:05-07:00",
+	} {
+		if t, err := time.Parse(layout, raw); err == nil {
+			return t
+		}
+	}
+	for _, layout := range []string{
+		"2006-01-02 15:04:05.999999999",
+		"2006-01-02 15:04:05",
+	} {
+		if t, err := time.ParseInLocation(layout, raw, time.Local); err == nil {
+			return t
+		}
+	}
+	return time.Time{}
 }
 
 // ListModels 聚合使用记录中的 requested_model，供筛选下拉。

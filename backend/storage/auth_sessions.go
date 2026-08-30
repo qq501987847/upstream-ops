@@ -23,6 +23,24 @@ func (r *AuthSessions) FindByChannel(channelID uint) (*AuthSession, error) {
 	return &s, nil
 }
 
+// ListByChannels 一次取回多个渠道的会话凭据，键为渠道 ID，供渠道列表批量预取，
+// 避免逐行 FindByChannel 的 N+1 查询（参照 Rates.ListByChannels）。
+// 没有 session 的渠道不会出现在返回的 map 中。
+func (r *AuthSessions) ListByChannels(channelIDs []uint) (map[uint]*AuthSession, error) {
+	out := make(map[uint]*AuthSession, len(channelIDs))
+	if len(channelIDs) == 0 {
+		return out, nil
+	}
+	var list []AuthSession
+	if err := r.db.Where("channel_id IN ?", channelIDs).Find(&list).Error; err != nil {
+		return nil, err
+	}
+	for i := range list {
+		out[list[i].ChannelID] = &list[i]
+	}
+	return out, nil
+}
+
 // Upsert 写入或更新会话。
 func (r *AuthSessions) Upsert(s *AuthSession) error {
 	var existing AuthSession

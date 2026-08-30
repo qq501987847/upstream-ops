@@ -34,14 +34,26 @@ func (rt *Runtime) recordUsage(
 	}
 	// 对齐 sub2api RecordUsage：OpenAI 总输入含 cache 明细 → 拆互斥桶再计费/落库
 	tokens = SplitOpenAIUsageBuckets(tokens)
-	pricing := rt.Pricing.Resolve(priceModel)
-	cost := CalculateCost(pricing, tokens, rate, billingRate)
+	usageAt := meta.RequestStartedAt
+	if usageAt.IsZero() {
+		usageAt = time.Now()
+	}
+	pricing := ModelPricing{}
+	if rt.Pricing != nil {
+		pricing = rt.Pricing.ResolveForUsage(priceModel, tokens, usageAt)
+	}
+	// 组级按次模式只在最终成功的客户端请求上扣一次；失败的 retry/failover
+	// 记录保留但金额为 0，避免一次请求因内部尝试次数被重复收费。
+	cost := CalculateCostForGroup(group, pricing, tokens, rate, billingRate, success)
 	reqType := storage.GatewayRequestTypeSync
 	if stream {
 		reqType = storage.GatewayRequestTypeStream
 	}
-	billingMode := "token"
-	if tokens.ImageOutputTokens > 0 {
+	billingMode := cost.BillingMode
+	if billingMode == "" {
+		billingMode = string(BillingModeToken)
+	}
+	if billingMode == string(BillingModeToken) && tokens.ImageOutputTokens > 0 {
 		billingMode = "image"
 	}
 	sourceGroupName := strings.TrimSpace(route.SourceGroupName)

@@ -3,8 +3,10 @@ package sub2api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -29,8 +31,333 @@ func TestSetHTTPConfigAppliesUserAgentAndTimeout(t *testing.T) {
 	if c.http.GetClient().Timeout != 45*time.Second {
 		t.Fatalf("timeout = %s", c.http.GetClient().Timeout)
 	}
+	if got := transportOf(t, c).ResponseHeaderTimeout; got != 45*time.Second {
+		t.Fatalf("response header timeout = %s, want configured 45s", got)
+	}
 	if _, err := c.getJSON(context.Background(), srv.URL, nil); err != nil {
 		t.Fatalf("getJSON: %v", err)
+	}
+}
+
+func TestNewUsesOriginalDefaultUserAgentUntilBrowserSessionIsApplied(t *testing.T) {
+	c := New()
+	if got := c.http.Header.Get("User-Agent"); got != "upstream-ops/0.1" {
+		t.Fatalf("default user agent = %q", got)
+	}
+
+	c.SetBrowserSession("Mozilla/5.0 test-browser", "cf_clearance=test")
+	if got := c.http.Header.Get("User-Agent"); got != "Mozilla/5.0 test-browser" {
+		t.Fatalf("browser user agent = %q", got)
+	}
+	if got := c.http.Header.Get("Cookie"); got != "cf_clearance=test" {
+		t.Fatalf("browser cookie = %q", got)
+	}
+}
+
+func TestGetJSONFallsBackToBrowserOnCloudflareChallenge(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`<html><title>Just a moment...</title></html>`))
+	}))
+	defer srv.Close()
+
+	c := New()
+	c.cloudflareRetryDelay = 0
+	browserCalls := 0
+	c.SetBrowserRequestFallback(func(_ context.Context, req connector.BrowserHTTPRequest) (*connector.BrowserHTTPResponse, error) {
+		browserCalls++
+		if req.Method != http.MethodGet || req.URL != srv.URL {
+			t.Fatalf("browser request = %#v", req)
+		}
+		if req.Headers["Authorization"] != "Bearer valid-token" {
+			t.Fatalf("authorization = %q", req.Headers["Authorization"])
+		}
+		return &connector.BrowserHTTPResponse{
+			StatusCode: http.StatusOK,
+			Body:       []byte(`{"code":0,"message":"success","data":{"balance":12.5}}`),
+		}, nil
+	})
+
+	body, err := c.getJSON(context.Background(), srv.URL, &connector.AuthSession{AccessToken: "valid-token"})
+	if err != nil {
+		t.Fatalf("getJSON: %v", err)
+	}
+	if browserCalls != 1 {
+		t.Fatalf("browser calls = %d, want 1", browserCalls)
+	}
+	if string(body) != `{"balance":12.5}` {
+		t.Fatalf("body = %s", body)
+	}
+}
+
+func TestGetJSONRetriesTransientCloudflareChallenge(t *testing.T) {
+	requestCount := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requestCount++
+		if requestCount == 1 {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`<html><title>Just a moment...</title></html>`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"code":0,"message":"success","data":{"today_actual_cost":1.25,"total_actual_cost":8.5}}`))
+	}))
+	defer srv.Close()
+
+	c := New()
+	c.cloudflareRetryDelay = 0
+	body, err := c.getJSON(context.Background(), srv.URL, &connector.AuthSession{AccessToken: "valid-token"})
+	if err != nil {
+		t.Fatalf("getJSON: %v", err)
+	}
+	if requestCount != 2 {
+		t.Fatalf("request count = %d, want 2", requestCount)
+	}
+	if !strings.Contains(string(body), `"today_actual_cost":1.25`) {
+		t.Fatalf("body = %s", body)
+	}
+}
+
+func TestGetJSONRetriesOnceAfterStaleConnectionEOF(t *testing.T) {
+	requestCount := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requestCount++
+		if requestCount == 1 {
+			hijacker, ok := w.(http.Hijacker)
+			if !ok {
+				t.Fatal("response writer does not support hijacking")
+			}
+			conn, _, err := hijacker.Hijack()
+			if err != nil {
+				t.Fatalf("hijack: %v", err)
+			}
+			_ = conn.Close()
+			return
+		}
+		_, _ = w.Write([]byte(`{"code":0,"message":"success","data":{"balance":12.5}}`))
+	}))
+	defer srv.Close()
+
+	c := New()
+	body, err := c.getJSON(context.Background(), srv.URL, nil)
+	if err != nil {
+		t.Fatalf("getJSON: %v", err)
+	}
+	if requestCount != 2 {
+		t.Fatalf("request count = %d, want one retry", requestCount)
+	}
+	if string(body) != `{"balance":12.5}` {
+		t.Fatalf("body = %s", body)
+	}
+}
+
+func TestGetJSONRetriesBrowserFallbackCloudflareChallenge(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`<html><title>Just a moment...</title></html>`))
+	}))
+	defer srv.Close()
+
+	c := New()
+	c.cloudflareRetryDelay = 0
+	browserCalls := 0
+	c.SetBrowserRequestFallback(func(_ context.Context, _ connector.BrowserHTTPRequest) (*connector.BrowserHTTPResponse, error) {
+		browserCalls++
+		if browserCalls == 1 {
+			return &connector.BrowserHTTPResponse{
+				StatusCode: http.StatusForbidden,
+				Body:       []byte(`<html><title>Just a moment...</title></html>`),
+			}, nil
+		}
+		return &connector.BrowserHTTPResponse{
+			StatusCode: http.StatusOK,
+			Body:       []byte(`{"code":0,"message":"success","data":{"today_actual_cost":1.25,"total_actual_cost":8.5}}`),
+		}, nil
+	})
+
+	body, err := c.getJSON(context.Background(), srv.URL, &connector.AuthSession{AccessToken: "valid-token"})
+	if err != nil {
+		t.Fatalf("getJSON: %v", err)
+	}
+	if browserCalls != 2 {
+		t.Fatalf("browser calls = %d, want 2", browserCalls)
+	}
+	if !strings.Contains(string(body), `"total_actual_cost":8.5`) {
+		t.Fatalf("body = %s", body)
+	}
+}
+
+func TestGetJSONRetriesTransientBrowserBridgeError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`<html><title>Just a moment...</title></html>`))
+	}))
+	defer srv.Close()
+
+	c := New()
+	c.cloudflareRetryDelay = 0
+	browserCalls := 0
+	c.SetBrowserRequestFallback(func(_ context.Context, _ connector.BrowserHTTPRequest) (*connector.BrowserHTTPResponse, error) {
+		browserCalls++
+		if browserCalls == 1 {
+			return nil, errors.New("Windows Chrome request decode: unexpected end of JSON input")
+		}
+		return &connector.BrowserHTTPResponse{
+			StatusCode: http.StatusOK,
+			Body:       []byte(`{"code":0,"message":"success","data":{"balance":12.5}}`),
+		}, nil
+	})
+
+	body, err := c.getJSON(context.Background(), srv.URL, nil)
+	if err != nil {
+		t.Fatalf("getJSON: %v", err)
+	}
+	if browserCalls != 2 {
+		t.Fatalf("browser calls = %d, want one retry after the transient bridge error", browserCalls)
+	}
+	if string(body) != `{"balance":12.5}` {
+		t.Fatalf("body = %s", body)
+	}
+}
+
+func TestCloudflareBackoffDelayGrowsWithAttempts(t *testing.T) {
+	c := New() // 默认基准间隔 500ms
+	for i := 0; i < 32; i++ {
+		// 第 1 次重试：2×基准 + 0~50% 抖动 = [1s, 1.5s]
+		if d := c.cloudflareBackoffDelay(1); d < time.Second || d > 1500*time.Millisecond {
+			t.Fatalf("attempt 1 delay = %s, want [1s, 1.5s]", d)
+		}
+		// 第 2 次重试：4×基准 + 抖动 = [2s, 3s]
+		if d := c.cloudflareBackoffDelay(2); d < 2*time.Second || d > 3*time.Second {
+			t.Fatalf("attempt 2 delay = %s, want [2s, 3s]", d)
+		}
+		// 深攻击位次也必须被上限压住：[3s, 4.5s]
+		if d := c.cloudflareBackoffDelay(9); d < 3*time.Second || d > 4500*time.Millisecond {
+			t.Fatalf("attempt 9 delay = %s, want [3s, 4.5s]", d)
+		}
+	}
+	c.cloudflareRetryDelay = 0
+	if d := c.cloudflareBackoffDelay(1); d != 0 {
+		t.Fatalf("zero base delay = %s, want 0", d)
+	}
+}
+
+func TestCheckAuthBalanceAndCostsShareMeAndCheckoutRequests(t *testing.T) {
+	meCalls, checkoutCalls, statsCalls := 0, 0, 0
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/auth/me", func(w http.ResponseWriter, r *http.Request) {
+		meCalls++
+		_, _ = w.Write([]byte(`{"code":0,"message":"","data":{"balance":50}}`))
+	})
+	mux.HandleFunc("/api/v1/payment/checkout-info", func(w http.ResponseWriter, r *http.Request) {
+		checkoutCalls++
+		_, _ = w.Write([]byte(`{"code":0,"message":"","data":{"balance_recharge_multiplier":2}}`))
+	})
+	mux.HandleFunc("/api/v1/usage/dashboard/stats", func(w http.ResponseWriter, r *http.Request) {
+		statsCalls++
+		_, _ = w.Write([]byte(`{"code":0,"message":"","data":{"today_actual_cost":10,"total_actual_cost":20}}`))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	c := New()
+	ch := &connector.Channel{SiteURL: srv.URL, RechargeMultiplierMode: connector.RechargeMultiplierModeDivide}
+	session := &connector.AuthSession{AccessToken: "token"}
+
+	// 模拟一次完整采集周期：EnsureSession(CheckAuth) → GetBalance → GetCosts 共用同一实例。
+	if err := c.CheckAuth(context.Background(), ch, session); err != nil {
+		t.Fatalf("CheckAuth: %v", err)
+	}
+	bal, err := c.GetBalance(context.Background(), ch, session)
+	if err != nil {
+		t.Fatalf("GetBalance: %v", err)
+	}
+	costs, err := c.GetCosts(context.Background(), ch, session)
+	if err != nil {
+		t.Fatalf("GetCosts: %v", err)
+	}
+
+	if bal.Balance != 25 {
+		t.Fatalf("balance = %v, want 25", bal.Balance)
+	}
+	if costs.TodayCost != 5 || costs.TotalCost != 10 {
+		t.Fatalf("costs = %#v, want today 5 / total 10", costs)
+	}
+	// 记忆化后整个周期 auth/me 与 checkout-info 各只应命中上游一次。
+	if meCalls != 1 {
+		t.Fatalf("auth/me calls = %d, want 1", meCalls)
+	}
+	if checkoutCalls != 1 {
+		t.Fatalf("checkout-info calls = %d, want 1", checkoutCalls)
+	}
+	if statsCalls != 1 {
+		t.Fatalf("dashboard stats calls = %d, want 1", statsCalls)
+	}
+}
+
+func TestMeCacheNotSharedAcrossSessions(t *testing.T) {
+	meCalls := 0
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/auth/me", func(w http.ResponseWriter, r *http.Request) {
+		meCalls++
+		_, _ = w.Write([]byte(`{"code":0,"message":"","data":{"balance":50}}`))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	c := New()
+	multiplier := 1.0
+	ch := &connector.Channel{SiteURL: srv.URL, RechargeMultiplier: &multiplier}
+	if err := c.CheckAuth(context.Background(), ch, &connector.AuthSession{AccessToken: "token-a"}); err != nil {
+		t.Fatalf("CheckAuth: %v", err)
+	}
+	// EnsureSession 可能中途刷新 token：换了凭据必须重新外呼，不得复用旧响应。
+	if _, err := c.GetBalance(context.Background(), ch, &connector.AuthSession{AccessToken: "token-b"}); err != nil {
+		t.Fatalf("GetBalance: %v", err)
+	}
+	if meCalls != 2 {
+		t.Fatalf("auth/me calls = %d, want 2 (per-credential cache)", meCalls)
+	}
+}
+
+func TestRedeemCodeInvalidatesMeCache(t *testing.T) {
+	meCalls := 0
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/auth/me", func(w http.ResponseWriter, r *http.Request) {
+		meCalls++
+		if meCalls == 1 {
+			_, _ = w.Write([]byte(`{"code":0,"message":"","data":{"balance":50}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"code":0,"message":"","data":{"balance":60}}`))
+	})
+	mux.HandleFunc("/api/v1/payment/checkout-info", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"code":0,"message":"","data":{"balance_recharge_multiplier":0}}`))
+	})
+	mux.HandleFunc("/api/v1/redeem", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"code":0,"message":"success","data":{"message":"ok","type":"balance","value":10}}`))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	c := New()
+	ch := &connector.Channel{SiteURL: srv.URL}
+	session := &connector.AuthSession{AccessToken: "token"}
+	if err := c.CheckAuth(context.Background(), ch, session); err != nil {
+		t.Fatalf("CheckAuth: %v", err)
+	}
+	if _, err := c.RedeemCode(context.Background(), ch, session, "gift"); err != nil {
+		t.Fatalf("RedeemCode: %v", err)
+	}
+	// 兑换后余额已变：GetBalance 必须重新外呼拿到新值，而不是吃 CheckAuth 的缓存。
+	bal, err := c.GetBalance(context.Background(), ch, session)
+	if err != nil {
+		t.Fatalf("GetBalance: %v", err)
+	}
+	if meCalls != 2 {
+		t.Fatalf("auth/me calls = %d, want 2 (cache invalidated after redeem)", meCalls)
+	}
+	if bal.Balance != 60 {
+		t.Fatalf("balance = %v, want 60 (post-redeem value)", bal.Balance)
 	}
 }
 
@@ -95,6 +422,42 @@ func TestRefreshSession(t *testing.T) {
 	}
 	if time.Until(session.ExpiresAt) <= 0 {
 		t.Fatalf("expires at = %s, want future", session.ExpiresAt)
+	}
+}
+
+func TestRefreshSessionFallsBackToBrowserOnCloudflareChallenge(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`<html><title>Just a moment...</title></html>`))
+	}))
+	defer srv.Close()
+
+	c := New()
+	browserCalls := 0
+	c.SetBrowserRequestFallback(func(_ context.Context, req connector.BrowserHTTPRequest) (*connector.BrowserHTTPResponse, error) {
+		browserCalls++
+		if req.Method != http.MethodPost || req.URL != srv.URL+"/api/v1/auth/refresh" {
+			t.Fatalf("browser request = %#v", req)
+		}
+		body, ok := req.Body.(map[string]string)
+		if !ok || body["refresh_token"] != "old-refresh" {
+			t.Fatalf("browser body = %#v", req.Body)
+		}
+		return &connector.BrowserHTTPResponse{
+			StatusCode: http.StatusOK,
+			Body:       []byte(`{"code":0,"message":"success","data":{"access_token":"new-token","refresh_token":"new-refresh","expires_in":3600}}`),
+		}, nil
+	})
+
+	session, err := c.RefreshSession(context.Background(), &connector.Channel{SiteURL: srv.URL}, &connector.AuthSession{RefreshToken: "old-refresh"})
+	if err != nil {
+		t.Fatalf("RefreshSession: %v", err)
+	}
+	if browserCalls != 1 {
+		t.Fatalf("browser calls = %d, want 1", browserCalls)
+	}
+	if session.AccessToken != "new-token" || session.RefreshToken != "new-refresh" {
+		t.Fatalf("session = %#v", session)
 	}
 }
 
@@ -555,7 +918,7 @@ func TestCreateSubscriptionRejectsComplexFlow(t *testing.T) {
 func TestListAPIKeys(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v1/groups/available", func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"code":0,"message":"success","data":[{"id":3,"name":"pro","description":"专业组","rate_multiplier":1.2}]}`))
+		_, _ = w.Write([]byte(`{"code":0,"message":"success","data":[{"id":3,"name":"pro","description":"专业组","platform":"grok","rate_multiplier":1.2}]}`))
 	})
 	mux.HandleFunc("/api/v1/groups/rates", func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"code":0,"message":"success","data":{"3":1.5}}`))
@@ -592,7 +955,7 @@ func TestListAPIKeys(t *testing.T) {
 func TestListAPIKeyGroups(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v1/groups/available", func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"code":0,"message":"success","data":[{"id":3,"name":"pro","description":"专业组","rate_multiplier":1.2}]}`))
+		_, _ = w.Write([]byte(`{"code":0,"message":"success","data":[{"id":3,"name":"pro","description":"专业组","platform":"grok","rate_multiplier":1.2}]}`))
 	})
 	mux.HandleFunc("/api/v1/groups/rates", func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"code":0,"message":"success","data":{"3":1.5}}`))
@@ -607,6 +970,26 @@ func TestListAPIKeyGroups(t *testing.T) {
 	}
 	if len(groups) != 1 || groups[0].ID == nil || *groups[0].ID != 3 || groups[0].Name != "pro" || groups[0].Ratio != 1.5 {
 		t.Fatalf("groups = %#v", groups)
+	}
+}
+
+func TestGetRatesIncludesGroupPlatform(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/groups/available", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"code":0,"message":"success","data":[{"id":3,"name":"pro","description":"专业组","platform":"xai","rate_multiplier":1.2}]}`))
+	})
+	mux.HandleFunc("/api/v1/groups/rates", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"code":0,"message":"success","data":{"3":1.5}}`))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	rates, err := New().GetRates(context.Background(), &connector.Channel{SiteURL: srv.URL}, &connector.AuthSession{AccessToken: "token"})
+	if err != nil {
+		t.Fatalf("GetRates: %v", err)
+	}
+	if len(rates) != 1 || !reflect.DeepEqual(rates[0].Platforms, []string{"grok"}) {
+		t.Fatalf("rates = %#v", rates)
 	}
 }
 
@@ -679,7 +1062,8 @@ func TestCreateUpdateDeleteRevealAPIKey(t *testing.T) {
 
 	c := New()
 	session := &connector.AuthSession{AccessToken: "token"}
-	created, err := c.CreateAPIKey(context.Background(), &connector.Channel{SiteURL: srv.URL}, session, connector.APIKeyCreateRequest{
+	channel := &connector.Channel{SiteURL: "http://127.0.0.1:1", APIBaseURL: srv.URL}
+	created, err := c.CreateAPIKey(context.Background(), channel, session, connector.APIKeyCreateRequest{
 		Name:      "main",
 		CustomKey: "sk-custom",
 	})
@@ -689,7 +1073,7 @@ func TestCreateUpdateDeleteRevealAPIKey(t *testing.T) {
 	if created.Key != "sk-custom" {
 		t.Fatalf("created = %#v", created)
 	}
-	updated, err := c.UpdateAPIKey(context.Background(), &connector.Channel{SiteURL: srv.URL}, session, 8, connector.APIKeyUpdateRequest{
+	updated, err := c.UpdateAPIKey(context.Background(), channel, session, 8, connector.APIKeyUpdateRequest{
 		Status: strPtr("disabled"),
 	})
 	if err != nil {
@@ -698,15 +1082,85 @@ func TestCreateUpdateDeleteRevealAPIKey(t *testing.T) {
 	if updated.Status != "disabled" {
 		t.Fatalf("updated status = %q", updated.Status)
 	}
-	if err := c.DeleteAPIKey(context.Background(), &connector.Channel{SiteURL: srv.URL}, session, 8); err != nil {
+	if err := c.DeleteAPIKey(context.Background(), channel, session, 8); err != nil {
 		t.Fatalf("DeleteAPIKey: %v", err)
 	}
-	key, err := c.RevealAPIKey(context.Background(), &connector.Channel{SiteURL: srv.URL}, session, 8)
+	key, err := c.RevealAPIKey(context.Background(), channel, session, 8)
 	if err != nil {
 		t.Fatalf("RevealAPIKey: %v", err)
 	}
 	if key != "sk-custom" {
 		t.Fatalf("key = %q", key)
+	}
+}
+
+func TestAPIKeyWritesFallBackToBrowserOnCloudflareChallenge(t *testing.T) {
+	directCalls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		directCalls++
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`<html><title>Attention Required! | Cloudflare</title></html>`))
+	}))
+	defer srv.Close()
+
+	c := New()
+	c.cloudflareRetryDelay = 0
+	browserMethods := make([]string, 0, 3)
+	c.SetBrowserRequestFallback(func(_ context.Context, req connector.BrowserHTTPRequest) (*connector.BrowserHTTPResponse, error) {
+		browserMethods = append(browserMethods, req.Method)
+		if req.Headers["Authorization"] != "Bearer token" {
+			t.Fatalf("authorization = %q", req.Headers["Authorization"])
+		}
+		switch req.Method {
+		case http.MethodPost:
+			if req.URL != srv.URL+"/api/v1/keys" {
+				t.Fatalf("create URL = %q", req.URL)
+			}
+			body, ok := req.Body.(map[string]any)
+			if !ok || body["name"] != "main" {
+				t.Fatalf("create body = %#v", req.Body)
+			}
+			return &connector.BrowserHTTPResponse{StatusCode: http.StatusOK, Body: []byte(`{"code":0,"message":"success","data":{"id":8,"key":"sk-browser","name":"main","status":"active"}}`)}, nil
+		case http.MethodPut:
+			if req.URL != srv.URL+"/api/v1/keys/8" {
+				t.Fatalf("update URL = %q", req.URL)
+			}
+			return &connector.BrowserHTTPResponse{StatusCode: http.StatusOK, Body: []byte(`{"code":0,"message":"success","data":{"id":8,"key":"sk-browser","name":"main","status":"disabled"}}`)}, nil
+		case http.MethodDelete:
+			if req.URL != srv.URL+"/api/v1/keys/8" {
+				t.Fatalf("delete URL = %q", req.URL)
+			}
+			return &connector.BrowserHTTPResponse{StatusCode: http.StatusOK, Body: []byte(`{"code":0,"message":"success","data":{"message":"ok"}}`)}, nil
+		default:
+			t.Fatalf("unexpected browser method %q", req.Method)
+			return nil, nil
+		}
+	})
+
+	channel := &connector.Channel{SiteURL: srv.URL}
+	session := &connector.AuthSession{AccessToken: "token"}
+	created, err := c.CreateAPIKey(context.Background(), channel, session, connector.APIKeyCreateRequest{Name: "main"})
+	if err != nil {
+		t.Fatalf("CreateAPIKey: %v", err)
+	}
+	if created.Key != "sk-browser" {
+		t.Fatalf("created = %#v", created)
+	}
+	updated, err := c.UpdateAPIKey(context.Background(), channel, session, 8, connector.APIKeyUpdateRequest{Status: strPtr("disabled")})
+	if err != nil {
+		t.Fatalf("UpdateAPIKey: %v", err)
+	}
+	if updated.Status != "disabled" {
+		t.Fatalf("updated = %#v", updated)
+	}
+	if err := c.DeleteAPIKey(context.Background(), channel, session, 8); err != nil {
+		t.Fatalf("DeleteAPIKey: %v", err)
+	}
+	if directCalls != 6 {
+		t.Fatalf("direct calls = %d, want 6 (one retry per write)", directCalls)
+	}
+	if !reflect.DeepEqual(browserMethods, []string{http.MethodPost, http.MethodPut, http.MethodDelete}) {
+		t.Fatalf("browser methods = %#v", browserMethods)
 	}
 }
 

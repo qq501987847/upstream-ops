@@ -11,34 +11,15 @@ type AuthResult struct {
 
 // CreateGroupInput 创建网关分组。
 type CreateGroupInput struct {
-	Name                 string `json:"name"`
-	Description          string `json:"description"`
-	RateSortDirection    string `json:"rate_sort_direction"`
-	RateResortEnabled    *bool  `json:"rate_resort_enabled"`
-	ModelMappingJSON     string `json:"model_mapping"`
-	ModelsJSON           string `json:"models_json"`
-	ModelsMode           string `json:"models_mode"`
-	RetryEnabled         *bool  `json:"retry_enabled"`
-	RetryCount           *int   `json:"retry_count"`
-	FailoverEnabled      *bool  `json:"failover_enabled"`
-	FailoverMax          *int   `json:"failover_max"`
-	FailoverOn4xx        *bool  `json:"failover_on_4xx"`
-	CooldownSeconds      *int   `json:"cooldown_seconds"`
-	FirstTokenTimeoutSec *int   `json:"first_token_timeout_sec"`
-	// UserAgent 组级统一 UA；路由 mode=group 时使用。
-	UserAgent string `json:"user_agent"`
-}
-
-// UpdateGroupInput 更新网关分组（指针字段：nil 表示不改）。
-type UpdateGroupInput struct {
-	Name                 *string `json:"name"`
-	Description          *string `json:"description"`
-	Status               *string `json:"status"`
-	RateSortDirection    *string `json:"rate_sort_direction"`
+	Name                 string  `json:"name"`
+	Description          string  `json:"description"`
+	RateSortDirection    string  `json:"rate_sort_direction"`
 	RateResortEnabled    *bool   `json:"rate_resort_enabled"`
-	ModelMappingJSON     *string `json:"model_mapping"`
-	ModelsJSON           *string `json:"models_json"`
-	ModelsMode           *string `json:"models_mode"`
+	ModelMappingJSON     string  `json:"model_mapping"`
+	ModelsJSON           string  `json:"models_json"`
+	ModelsMode           string  `json:"models_mode"`
+	BillingMode          string  `json:"billing_mode"`
+	PerRequestPrice      float64 `json:"per_request_price"`
 	RetryEnabled         *bool   `json:"retry_enabled"`
 	RetryCount           *int    `json:"retry_count"`
 	FailoverEnabled      *bool   `json:"failover_enabled"`
@@ -46,18 +27,43 @@ type UpdateGroupInput struct {
 	FailoverOn4xx        *bool   `json:"failover_on_4xx"`
 	CooldownSeconds      *int    `json:"cooldown_seconds"`
 	FirstTokenTimeoutSec *int    `json:"first_token_timeout_sec"`
+	// UserAgent 组级统一 UA；路由 mode=group 时使用。
+	UserAgent string `json:"user_agent"`
+}
+
+// UpdateGroupInput 更新网关分组（指针字段：nil 表示不改）。
+type UpdateGroupInput struct {
+	Name                 *string  `json:"name"`
+	Description          *string  `json:"description"`
+	Status               *string  `json:"status"`
+	RateSortDirection    *string  `json:"rate_sort_direction"`
+	RateResortEnabled    *bool    `json:"rate_resort_enabled"`
+	ModelMappingJSON     *string  `json:"model_mapping"`
+	ModelsJSON           *string  `json:"models_json"`
+	ModelsMode           *string  `json:"models_mode"`
+	BillingMode          *string  `json:"billing_mode"`
+	PerRequestPrice      *float64 `json:"per_request_price"`
+	RetryEnabled         *bool    `json:"retry_enabled"`
+	RetryCount           *int     `json:"retry_count"`
+	FailoverEnabled      *bool    `json:"failover_enabled"`
+	FailoverMax          *int     `json:"failover_max"`
+	FailoverOn4xx        *bool    `json:"failover_on_4xx"`
+	CooldownSeconds      *int     `json:"cooldown_seconds"`
+	FirstTokenTimeoutSec *int     `json:"first_token_timeout_sec"`
 	// UserAgent 空串=清除组级 UA。
 	UserAgent *string `json:"user_agent"`
 }
 
 // CreateKeyInput 创建网关 API Key。
 type CreateKeyInput struct {
-	GroupID         uint    `json:"group_id"`
-	Name            string  `json:"name"`
-	Quota           float64 `json:"quota"`
-	IPWhitelistJSON string  `json:"ip_whitelist"`
-	IPBlacklistJSON string  `json:"ip_blacklist"`
-	CustomKey       string  `json:"custom_key"`
+	GroupID uint    `json:"group_id"`
+	Name    string  `json:"name"`
+	Quota   float64 `json:"quota"`
+	// Concurrency is the per-key in-flight request limit; 0 means unlimited.
+	Concurrency     int    `json:"concurrency"`
+	IPWhitelistJSON string `json:"ip_whitelist"`
+	IPBlacklistJSON string `json:"ip_blacklist"`
+	CustomKey       string `json:"custom_key"`
 	// KeyLen 自动生成时 sk- 之后的字符长度：16/24/32/48/64（仅 custom_key 为空时生效；默认 48）
 	KeyLen int `json:"key_len"`
 }
@@ -70,12 +76,14 @@ type CreateKeyResult struct {
 
 // UpdateKeyInput 更新网关 API Key（指针字段：nil 表示不改）。
 type UpdateKeyInput struct {
-	Name            *string  `json:"name"`
-	Status          *string  `json:"status"`
-	Quota           *float64 `json:"quota"`
-	IPWhitelistJSON *string  `json:"ip_whitelist"`
-	IPBlacklistJSON *string  `json:"ip_blacklist"`
-	ResetQuotaUsed  *bool    `json:"reset_quota_used"`
+	Name   *string  `json:"name"`
+	Status *string  `json:"status"`
+	Quota  *float64 `json:"quota"`
+	// Concurrency: 0 means unlimited.
+	Concurrency     *int    `json:"concurrency"`
+	IPWhitelistJSON *string `json:"ip_whitelist"`
+	IPBlacklistJSON *string `json:"ip_blacklist"`
+	ResetQuotaUsed  *bool   `json:"reset_quota_used"`
 }
 
 // CreateProviderInput 创建直连渠道（GatewayProvider）。
@@ -120,6 +128,7 @@ type RouteInput struct {
 	BillingRateMultiplier float64 `json:"billing_rate_multiplier"`
 	Enabled               bool    `json:"enabled"`
 	ModelMappingJSON      string  `json:"model_mapping"`
+	ModelWhitelistJSON    string  `json:"model_whitelist"`
 	UpstreamProtocol      string  `json:"upstream_protocol"`
 	Concurrency           int     `json:"concurrency"`
 	// UserAgentMode: passthrough | group | custom
@@ -163,10 +172,15 @@ type ModelSource struct {
 
 // ModelListItem 组内模型清单项（sync 来自上游，custom 为手工）。
 type ModelListItem struct {
-	ID         string        `json:"id"`
-	Source     string        `json:"source"` // sync | custom
-	ChannelIDs []uint        `json:"channel_ids,omitempty"`
-	Sources    []ModelSource `json:"sources,omitempty"`
+	ID string `json:"id"`
+	// VisionEnabled is an explicit downstream allow-list. It is intentionally
+	// false by default: source model lists do not reliably describe modality.
+	// Enabling it lets this public model accept image inputs; it does not claim
+	// that every upstream route behind the model actually supports vision.
+	VisionEnabled bool          `json:"vision_enabled"`
+	Source        string        `json:"source"` // sync | custom
+	ChannelIDs    []uint        `json:"channel_ids,omitempty"`
+	Sources       []ModelSource `json:"sources,omitempty"`
 }
 
 // ModelPreviewItem 模型预览项（尚未落库的合并结果）。
@@ -200,6 +214,24 @@ type ModelSyncResult struct {
 	OKCount    int                    `json:"ok_count"`
 	FailCount  int                    `json:"fail_count"`
 	SkipCount  int                    `json:"skip_count"`
+}
+
+// RouteModelDiscoveryResult 是针对单条路由读取实际上游模型清单的结果。
+// Models 保留上游返回的原始 ID，供路由白名单使用；不会把客户端别名或组级映射写进去。
+type RouteModelDiscoveryResult struct {
+	RouteID           uint     `json:"route_id"`
+	SourceKind        string   `json:"source_kind"`
+	ChannelID         uint     `json:"channel_id,omitempty"`
+	ChannelName       string   `json:"channel_name,omitempty"`
+	GatewayProviderID uint     `json:"provider_id,omitempty"`
+	ProviderName      string   `json:"provider_name,omitempty"`
+	Label             string   `json:"label"`
+	Models            []string `json:"models"`
+	ModelCount        int      `json:"model_count"`
+	OK                bool     `json:"ok"`
+	Skipped           bool     `json:"skipped"`
+	Error             string   `json:"error,omitempty"`
+	SkipReason        string   `json:"skip_reason,omitempty"`
 }
 
 // routeModelPull 单路由拉模型中间结果（并发拉取后主协程按路由序合并去重）。

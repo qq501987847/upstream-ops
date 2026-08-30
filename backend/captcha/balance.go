@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bejix/upstream-ops/backend/config"
@@ -32,13 +33,40 @@ type balanceResp struct {
 	Balance          *float64 `json:"balance"`
 }
 
+const (
+	// balanceHTTPTimeout 单次 getBalance 的 HTTP 超时。
+	balanceHTTPTimeout = 30 * time.Second
+	// balanceRefreshWorkers 批量刷新余额的最大并发。各打码平台的余额接口相互独立，
+	// 小并发即可把总耗时从"逐家 30s 累加"压到"最慢一家"，又不至于瞬间打满出口 / 代理。
+	balanceRefreshWorkers = 4
+)
+
+// newBalanceClient 构造 getBalance 用的 HTTP 客户端；proxyURL 为空表示直连。
+func newBalanceClient(proxyURL string) *resty.Client {
+	client := resty.New().SetTimeout(balanceHTTPTimeout)
+	if proxyURL != "" {
+		client.SetProxy(proxyURL)
+	}
+	return client
+}
+
 func FetchBalance(ctx context.Context, cfg *storage.CaptchaConfig, apiKey string) (*BalanceResult, error) {
 	return FetchBalanceWithProxy(ctx, cfg, apiKey, "")
 }
 
 func FetchBalanceWithProxy(ctx context.Context, cfg *storage.CaptchaConfig, apiKey string, proxyURL string) (*BalanceResult, error) {
+	return fetchBalanceWithClient(ctx, cfg, apiKey, newBalanceClient(proxyURL))
+}
+
+// fetchBalanceWithClient 用给定 client 拉取余额；批量刷新场景由调用方复用同一 client，
+// 避免每个配置各建一个 resty.Client。resty.Client 本身支持并发使用。
+func fetchBalanceWithClient(ctx context.Context, cfg *storage.CaptchaConfig, apiKey string, client *resty.Client) (*BalanceResult, error) {
 	if cfg == nil {
 		return nil, errors.New("captcha config is nil")
+	}
+	// 自建 CloakBrowser 无远程余额；返回 local 单位供 UI 展示。
+	if cfg.Type == storage.CaptchaCloakBrowser {
+		return &BalanceResult{Balance: 0, Unit: "local"}, nil
 	}
 	if apiKey == "" {
 		return nil, fmt.Errorf("%s: api key is empty", cfg.Type)
@@ -46,10 +74,6 @@ func FetchBalanceWithProxy(ctx context.Context, cfg *storage.CaptchaConfig, apiK
 	base, unit, err := balanceEndpoint(cfg)
 	if err != nil {
 		return nil, err
-	}
-	client := resty.New().SetTimeout(30 * time.Second)
-	if proxyURL != "" {
-		client.SetProxy(proxyURL)
 	}
 	resp, err := client.R().
 		SetContext(ctx).
@@ -81,23 +105,30 @@ func RefreshBalance(ctx context.Context, repo *storage.Captchas, cipher *crypto.
 }
 
 func RefreshBalanceWithProxy(ctx context.Context, repo *storage.Captchas, cipher *crypto.Cipher, cfg *storage.CaptchaConfig, proxyCfg config.ProxyConfig) (*storage.CaptchaConfig, error) {
+	proxyURL := ""
+	var proxyErr error
+	if cfg.ProxyEnabled {
+		proxyURL, proxyErr = proxyCfg.ActiveURL()
+	}
+	return refreshBalanceWithClient(ctx, repo, cipher, cfg, newBalanceClient(proxyURL), proxyErr)
+}
+
+// refreshBalanceWithClient 单个配置的刷新核心。client 由调用方传入以便批量场景复用；
+// proxyErr 非 nil 表示该配置启用代理但全局代理配置无效，按采集失败落库后返回。
+func refreshBalanceWithClient(ctx context.Context, repo *storage.Captchas, cipher *crypto.Cipher, cfg *storage.CaptchaConfig, client *resty.Client, proxyErr error) (*storage.CaptchaConfig, error) {
 	apiKey, err := cipher.Decrypt(cfg.APIKeyCipher)
 	if err != nil {
 		return cfg, err
 	}
 
 	now := time.Now()
-	proxyURL := ""
-	if cfg.ProxyEnabled {
-		proxyURL, err = proxyCfg.ActiveURL()
-		if err != nil {
-			_ = repo.UpdateBalance(cfg.ID, cfg.LastBalance, cfg.BalanceUnit, err.Error(), now)
-			cfg.BalanceAt = &now
-			cfg.BalanceError = err.Error()
-			return cfg, err
-		}
+	if proxyErr != nil {
+		_ = repo.UpdateBalance(cfg.ID, cfg.LastBalance, cfg.BalanceUnit, proxyErr.Error(), now)
+		cfg.BalanceAt = &now
+		cfg.BalanceError = proxyErr.Error()
+		return cfg, proxyErr
 	}
-	res, err := FetchBalanceWithProxy(ctx, cfg, apiKey, proxyURL)
+	res, err := fetchBalanceWithClient(ctx, cfg, apiKey, client)
 	if err != nil {
 		_ = repo.UpdateBalance(cfg.ID, cfg.LastBalance, cfg.BalanceUnit, err.Error(), now)
 		cfg.BalanceAt = &now
@@ -125,15 +156,55 @@ func RefreshAllBalancesWithProxy(ctx context.Context, repo *storage.Captchas, ci
 	if err != nil {
 		return nil, err
 	}
-	results := make([]BalanceRefreshResult, 0, len(list))
-	for i := range list {
-		cfg := &list[i]
-		updated, err := RefreshBalanceWithProxy(ctx, repo, cipher, cfg, proxyCfg)
-		if err != nil && log != nil {
-			log.Warn("refresh captcha balance failed", "captcha", cfg.Name, "type", cfg.Type, "err", err)
-		}
-		results = append(results, BalanceRefreshResult{Config: updated, Error: err})
+	results := make([]BalanceRefreshResult, len(list))
+	if len(list) == 0 {
+		return results, nil
 	}
+
+	// 代理是全局唯一 URL（每个配置只有开 / 关开关，没有各自的代理地址），
+	// 因此最多两种 client：直连与走代理各一个，所有配置复用，不再逐配置新建。
+	directClient := newBalanceClient("")
+	proxyClient := directClient
+	var proxyErr error
+	for i := range list {
+		if !list[i].ProxyEnabled {
+			continue
+		}
+		proxyURL, err := proxyCfg.ActiveURL()
+		if err != nil {
+			proxyErr = err
+		} else if proxyURL != "" {
+			proxyClient = newBalanceClient(proxyURL)
+		}
+		break
+	}
+
+	// 各平台余额接口相互独立，用小并发并行刷新，避免逐家 30s 超时串行累加吃光调度预算。
+	sem := make(chan struct{}, balanceRefreshWorkers)
+	var wg sync.WaitGroup
+	for i := range list {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			cfg := &list[i]
+			client := directClient
+			var perr error
+			if cfg.ProxyEnabled {
+				perr = proxyErr
+				client = proxyClient
+			}
+			updated, err := refreshBalanceWithClient(ctx, repo, cipher, cfg, client, perr)
+			if err != nil && log != nil {
+				log.Warn("refresh captcha balance failed", "captcha", cfg.Name, "type", cfg.Type, "err", err)
+			}
+			// 每个 goroutine 只写自己的下标，results 无需加锁，顺序与 list 一致。
+			results[i] = BalanceRefreshResult{Config: updated, Error: err}
+		}(i)
+	}
+	wg.Wait()
 	return results, nil
 }
 
@@ -150,14 +221,20 @@ func balanceEndpoint(cfg *storage.CaptchaConfig) (string, string, error) {
 		return "https://api.anti-captcha.com", "usd", nil
 	case storage.CaptchaYesCaptcha:
 		return "https://api.yescaptcha.com", "points", nil
+	case storage.CaptchaCloakBrowser:
+		return "", "local", nil
 	default:
 		return "", "", fmt.Errorf("unknown captcha provider: %s", cfg.Type)
 	}
 }
 
 func balanceUnit(t storage.CaptchaProviderType) string {
-	if t == storage.CaptchaYesCaptcha {
+	switch t {
+	case storage.CaptchaYesCaptcha:
 		return "points"
+	case storage.CaptchaCloakBrowser:
+		return "local"
+	default:
+		return "usd"
 	}
-	return "usd"
 }

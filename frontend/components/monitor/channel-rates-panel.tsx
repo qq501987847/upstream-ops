@@ -7,23 +7,10 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip"
 import { useChannels, useChannelRates } from "@/lib/queries"
-import { channelTypeLabel, formatRatio, relativeTime } from "@/lib/format"
+import { formatRatio, ratioTone, relativeTime } from "@/lib/format"
 import { cn } from "@/lib/utils"
 import type { Channel } from "@/lib/api-types"
-
-/**
- * 按倍率给 chip 上色：
- *   <= 0.8 折扣 → 绿
- *   0.8 ~ 1.2 正常 → 默认
- *   > 1.2 加价 → 橙
- *   > 2     高溢价 → 红
- */
-function ratioTone(r: number): string {
-  if (r <= 0.8) return "bg-success/10 text-success ring-success/20"
-  if (r > 2) return "bg-danger/10 text-danger ring-danger/20"
-  if (r > 1.2) return "bg-warning/10 text-warning ring-warning/20"
-  return "bg-muted text-foreground ring-border"
-}
+import { ChannelTypeBadge } from "@/components/channel-type-badge"
 
 function ChannelRateRow({ channel }: { channel: Channel }) {
   const { data, loading } = useChannelRates(channel.id)
@@ -36,16 +23,7 @@ function ChannelRateRow({ channel }: { channel: Channel }) {
       <div className="flex shrink-0 items-center gap-2 sm:w-44 sm:flex-col sm:items-start">
         <div className="flex items-center gap-2">
           <span className="text-sm font-semibold text-foreground">{channel.name}</span>
-          <span
-            className={cn(
-              "inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-medium ring-1 ring-inset",
-              channel.type === "newapi"
-                ? "bg-brand/10 text-brand ring-brand/20"
-                : "bg-foreground/5 text-foreground ring-border",
-            )}
-          >
-            {channelTypeLabel(channel.type)}
-          </span>
+          <ChannelTypeBadge type={channel.type} muted />
         </div>
         <span className="text-[11px] text-muted-foreground">
           {rates.length > 0

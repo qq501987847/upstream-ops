@@ -23,6 +23,7 @@ export type CaptchaProviderType =
   | "2captcha"
   | "anticaptcha"
   | "yescaptcha"
+  | "cloakbrowser"
 
 export type MonitorJob = "login" | "balance" | "rates"
 
@@ -47,6 +48,7 @@ export interface Channel {
   name: string
   type: ChannelType
   site_url: string
+  api_base_url: string
   username: string
   sort_order: number
   user_id?: string
@@ -56,6 +58,7 @@ export interface Channel {
   ignore_announcements: boolean
   subscription_enabled: boolean
   proxy_enabled: boolean
+  tls_insecure_skip_verify: boolean
   captcha_config_id?: number | null
   balance_threshold: number
   recharge_multiplier?: number | null
@@ -66,6 +69,9 @@ export interface Channel {
   today_cost?: number | null
   total_cost?: number | null
   last_error?: string
+  /** 订阅用量缓存（SubscriptionUsageInfo JSON），由后台采集写入，瓦片直接读它 */
+  last_subscription_usage?: string
+  last_subscription_usage_at?: string | null
   created_at: string
   updated_at: string
 }
@@ -100,6 +106,7 @@ export interface RateSnapshot {
   remote_group_id?: number | null
   model_name: string
   description?: string
+  platforms?: string[]
   ratio: number
   completion_ratio: number
   first_seen_at: string
@@ -188,6 +195,58 @@ export interface MonitorLog {
   finished_at: string
 }
 
+export interface UpstreamMonitorTimelinePoint {
+  status: string
+  latency_ms: number | null
+  ping_latency_ms: number | null
+  checked_at: string
+}
+
+export interface UpstreamMonitorExtraModel {
+  model: string
+  status: string
+  latency_ms: number | null
+}
+
+export interface UpstreamMonitorItem {
+  id: number
+  name: string
+  provider: string
+  group_name: string
+  primary_model: string
+  primary_status: string
+  primary_latency_ms: number | null
+  primary_ping_latency_ms: number | null
+  availability_7d: number
+  extra_models: UpstreamMonitorExtraModel[]
+  timeline: UpstreamMonitorTimelinePoint[]
+  rate_link_state?: "unmatched" | "confirmed" | "invalid"
+  rate_match?: RateSnapshot
+}
+
+export interface UpstreamMonitorRateCandidate extends RateSnapshot {
+  confidence: "high" | "medium" | "low"
+  score: number
+}
+
+export interface UpstreamMonitorSource {
+  channel_id: number
+  channel_name: string
+  channel_type: ChannelType
+  site_url: string
+  supported: boolean
+  refreshing: boolean
+  items: UpstreamMonitorItem[]
+  error?: string
+  fetched_at?: string
+}
+
+export interface UpstreamMonitorOverview {
+  sources: UpstreamMonitorSource[]
+  refreshing: boolean
+  fetched_at: string
+}
+
 export interface DashboardLowest {
   channel_id: number
   name: string
@@ -215,6 +274,7 @@ export interface DashboardSummary {
   lowest_balance: DashboardLowest | null
   channels: DashboardChannelStat[]
   recent_rate_changes: RateChangeLog[]
+  today_rate_change_count: number
 }
 
 export interface BalanceTrendPoint {
@@ -225,6 +285,43 @@ export interface BalanceTrendPoint {
 export interface CostTrendPoint {
   day: string
   cost: number
+}
+
+export type FinanceEntryKind = "recharge" | "income" | "expense" | "refund"
+export type FinancePaymentMethod = "wechat" | "alipay" | "bank" | "cash" | "other"
+
+export interface FinanceEntry {
+  id: number
+  channel_id?: number | null
+  kind: FinanceEntryKind
+  amount: number
+  currency: string
+  payment_method: FinancePaymentMethod
+  note?: string
+  occurred_at: string
+  created_at: string
+  updated_at: string
+}
+
+export interface FinanceSummary {
+  recharge: number
+  income: number
+  expense: number
+  refund: number
+  net_cash_flow: number
+  total_cost: number
+}
+
+export interface FinanceChannelSummary extends FinanceSummary {
+  channel_id?: number | null
+  channel_name: string
+}
+
+export interface FinanceOverview {
+  entries: FinanceEntry[]
+  summary: FinanceSummary
+  channels: FinanceChannelSummary[]
+  channel_names: Record<string, string>
 }
 
 export interface SystemAuthConfig {
@@ -251,6 +348,7 @@ export interface SystemSchedulerRetentionConfig {
 export interface SystemSchedulerConfig {
   balanceCron: string
   rateCron: string
+  healthCron: string
   concurrency: number
   retention: SystemSchedulerRetentionConfig
 }
@@ -293,6 +391,20 @@ export interface SystemGatewayConfig {
   usageErrorMsgRunes: number
   usageErrorHeaderValueRunes: number
   usageErrorHeadersJSONBytes: number
+  /** 已提交 SSE 流的下游保活间隔（秒）。 */
+  streamKeepaliveSeconds: number
+  /** 上游 SSE 收到有效数据后的最大空闲时长（秒）。 */
+  streamIdleTimeoutSeconds: number
+  /** 上游单条 SSE 行最大字节数。 */
+  streamMaxLineBytes: number
+  /** 开启匿名模型状态与 API Key 持有者只读查询门户。必须同时开启管理员鉴权。 */
+  publicPortalEnabled: boolean
+  /** 允许匿名状态页展示的模型 ID 白名单。 */
+  publicModels: string[]
+  /** 展示给 API Key 持有者的一键复制调用地址。 */
+  publicBaseURL: string
+  /** 展示折算比例：1 USD = N 积分；不改变真实 USD 配额。 */
+  pointsPerUSD: number
 }
 
 export interface SystemConfig {
@@ -532,20 +644,50 @@ export interface UpstreamSyncTargetProxy {
 }
 
 export type UpstreamSyncRateConvertMode = "raw" | "multiply_100" | "divide_100" | "custom"
+export type UpstreamSyncSchedulingPolicy = "auto" | "paused"
+export type UpstreamSyncHealthCheckMode = "inherit" | "disabled"
+
+export interface UpstreamSyncAccountHealth {
+  status: "unknown" | "healthy" | "unhealthy" | string
+  paused: boolean
+  failure_streak: number
+  success_streak: number
+  last_checked_at?: string | null
+  last_healthy_at?: string | null
+  last_model?: string
+  last_first_token_latency_ms?: number | null
+  last_total_latency_ms?: number | null
+  /** real_probe = 本服务真实模型探测；upstream_status = 源 Sub2API 已有状态 */
+  last_check_source?: "real_probe" | "upstream_status" | string
+  last_upstream_monitor_name?: string
+  last_upstream_checked_at?: string | null
+  last_error?: string
+  scheduling_pending: boolean
+  last_scheduling_error?: string
+}
 
 export interface UpstreamSyncAccount {
   id?: number
   source_channel_id: number
+  /** 只读展示元数据，由后端按本地渠道/倍率快照补齐 */
+  source_channel_name?: string
   source_group_id?: number | null
   source_group_name?: string
+  source_group_display_name?: string
+  effective_rate_multiplier?: number
   proxy_id?: number | null
   concurrency: number
   weight: number
   rate_convert_mode: UpstreamSyncRateConvertMode
   rate_convert_value: number
   enabled: boolean
+  scheduling_policy: UpstreamSyncSchedulingPolicy
   test_enabled: boolean
   test_model?: string
+  health_check_mode: UpstreamSyncHealthCheckMode
+  health_test_model?: string
+  health?: UpstreamSyncAccountHealth
+  model_whitelist: string[]
 }
 
 export interface UpstreamSyncGroup {
@@ -564,6 +706,24 @@ export interface UpstreamSyncGroup {
   custom_error_codes_enabled: boolean
   custom_error_codes?: string
   rate_sort_direction: "asc" | "desc"
+  account_rate_protection_enabled: boolean
+  account_rate_pause_threshold: number
+  account_rate_resume_threshold: number
+  health_check_enabled: boolean
+  health_first_token_threshold_ms: number
+  health_failure_threshold: number
+  health_recovery_threshold: number
+  health_use_upstream_status: boolean
+  health_upstream_status_max_age_seconds: number
+  target_group_rate_adjustment_enabled: boolean
+  target_group_rate_average_threshold: number
+  target_group_rate_high_threshold: number
+  target_group_rate_high_percentage: number
+  target_group_rate_adjusted_value: number
+  target_group_rate_restore_enabled: boolean
+  target_group_rate_cooldown_minutes: number
+  target_group_rate_adjustment_active: boolean
+  target_group_rate_last_changed_at?: string | null
   accounts: UpstreamSyncAccount[]
   enabled: boolean
   apply_status?: string
@@ -596,6 +756,7 @@ export type GatewayGroupStatus = "active" | "disabled"
 export type GatewayRateSortDirection = "asc" | "desc"
 export type GatewayRateConvertMode = "raw" | "multiply_100" | "divide_100" | "custom"
 export type GatewayModelsMode = "auto" | "manual" | "hybrid"
+export type GatewayBillingMode = "token" | "per_request"
 /** 上游协议：auto / OpenAI Chat / OpenAI Responses / Anthropic；openai 为 chat 历史别名 */
 export type GatewayUpstreamProtocol =
   | "auto"
@@ -620,6 +781,9 @@ export interface GatewayGroup {
   model_mapping?: string
   models_json?: string
   models_mode: GatewayModelsMode
+  /** 下游 Key 扣费方式；按次价格为最终 USD/次售价。 */
+  billing_mode?: GatewayBillingMode
+  per_request_price?: number
   /** 重试总开关：关闭则失败直接回显，不重试不顺延 */
   retry_enabled?: boolean
   /** 同一路由额外重试次数（不含首次） */
@@ -657,6 +821,8 @@ export interface GatewayKey {
   status: GatewayKeyStatus
   quota: number
   quota_used: number
+  /** 单个 Key 的同时在途请求上限；0 表示不限。 */
+  concurrency: number
   ip_whitelist?: string
   ip_blacklist?: string
   last_used_at?: string | null
@@ -725,6 +891,8 @@ export interface GatewayRoute {
   billing_rate_multiplier: number
   enabled: boolean
   model_mapping?: string
+  /** 实际发送给上游的模型 ID 白名单；空值表示该路由接受全部模型。 */
+  model_whitelist?: string
   upstream_protocol: GatewayUpstreamProtocol
   concurrency: number
   /** 透传 / 组 UA / 自定义；默认透传 */
@@ -753,6 +921,8 @@ export interface GatewayModelSource {
 
 export interface GatewayModelListItem {
   id: string
+  /** 是否允许客户端向该公开模型提交图片输入；默认关闭。 */
+  vision_enabled?: boolean
   source: "sync" | "custom"
   channel_ids?: number[]
   sources?: GatewayModelSource[]
@@ -772,6 +942,23 @@ export interface GatewayModelTestResult {
   status_code: number
   latency_ms: number
   error?: string
+}
+
+export interface GatewayRouteModelsResult {
+  route_id: number
+  source_kind: string
+  channel_id?: number
+  channel_name?: string
+  provider_id?: number
+  provider_name?: string
+  label: string
+  /** 上游 /v1/models 返回的原始模型 ID。 */
+  models: string[]
+  model_count: number
+  ok: boolean
+  skipped: boolean
+  error?: string
+  skip_reason?: string
 }
 
 export interface GatewayModelSyncRouteResult {
@@ -937,6 +1124,106 @@ export interface GatewayUsageModelOption {
   count: number
 }
 
+/** 对外只读门户 DTO：仅含 API Key 持有者应见的数据，不复用管理端原始 usage log。 */
+export type PublicGatewayModelStatus = "available" | "degraded" | "unavailable" | "unknown"
+export type PublicGatewayLatencyBand = "fast" | "normal" | "slow" | "unknown"
+
+export interface PublicGatewayStatusModel {
+  model: string
+  status: PublicGatewayModelStatus
+  latency_band: PublicGatewayLatencyBand
+  observed_at?: string | null
+}
+
+export interface PublicGatewayStatusResponse {
+  object: "gateway_status"
+  updated_at: string
+  /** 管理员设置的公开 API Base URL。 */
+  base_url: string
+  models: PublicGatewayStatusModel[]
+}
+
+/** 门户模型测试接口：仅返回当前 API Key 可见的模型标识。 */
+export interface PublicGatewayModelsResponse {
+  object: "list"
+  data: Array<{
+    id: string
+    object: "model"
+  }>
+}
+
+export interface PublicGatewayBalance {
+  limited: boolean
+  quota_usd?: number
+  used_usd: number
+  remaining_usd?: number | null
+  points_per_usd: number
+  quota_points?: number | null
+  used_points: number
+  remaining_points?: number | null
+}
+
+export interface PublicGatewayUsageSummary {
+  total_requests: number
+  last_24h_requests: number
+  success_count: number
+  error_count: number
+  total_input_tokens: number
+  total_output_tokens: number
+  total_actual_cost_usd: number
+  average_duration_ms: number
+}
+
+export interface PublicGatewayUsageModel {
+  model: string
+  requests: number
+  success_count: number
+  error_count: number
+  input_tokens: number
+  output_tokens: number
+  actual_cost_usd: number
+  average_duration_ms: number
+}
+
+export interface PublicGatewayUsageDay {
+  day: string
+  requests: number
+  success_count: number
+  input_tokens: number
+  output_tokens: number
+  actual_cost_usd: number
+}
+
+export interface PublicGatewayUsageRecord {
+  model: string
+  input_tokens: number
+  output_tokens: number
+  actual_cost_usd: number
+  duration_ms: number
+  success: boolean
+  status_code: number
+  created_at: string
+}
+
+export interface PublicGatewayUsage {
+  summary: PublicGatewayUsageSummary
+  models: PublicGatewayUsageModel[]
+  days: PublicGatewayUsageDay[]
+  recent: PublicGatewayUsageRecord[]
+}
+
+export interface PublicGatewayPortalAccount {
+  object: "gateway_portal_account"
+  key_name: string
+  key_prefix: string
+  balance: PublicGatewayBalance
+  usage: PublicGatewayUsage
+  models: string[]
+  usage_from: string
+  usage_to: string
+  exchange_note: string
+}
+
 export interface ModelPriceOverride {
   id: number
   model_name: string
@@ -944,9 +1231,32 @@ export interface ModelPriceOverride {
   output_price_per_token: number
   cache_creation_price_per_token: number
   cache_read_price_per_token: number
+  /** USD or CNY_EQ_USD; CNY_EQ_USD is intentionally calculated 1:1. */
+  currency?: string
+  tiers_json?: string
+  peak_windows_json?: string
+  tiers?: ModelPriceTier[]
+  peak_windows?: ModelPeakWindow[]
   enabled: boolean
   created_at: string
   updated_at: string
+}
+
+export interface ModelPriceTier {
+  min_input_tokens: number
+  max_input_tokens: number
+  input_price_per_token: number
+  output_price_per_token: number
+  cache_creation_price_per_token: number
+  cache_read_price_per_token: number
+}
+
+export interface ModelPeakWindow {
+  weekdays?: number[]
+  start_minute: number
+  end_minute: number
+  timezone?: string
+  multiplier: number
 }
 
 /** 内置默认价（只读），字段与覆盖表 per-token 一致 */

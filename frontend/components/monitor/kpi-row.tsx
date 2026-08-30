@@ -6,7 +6,6 @@ import { cn } from "@/lib/utils"
 import {
   useDashboardSummary,
   useGatewayUsageStatsToday,
-  useRateChanges,
 } from "@/lib/queries"
 import { formatTokens, money } from "@/lib/format"
 import type { LucideIcon } from "lucide-react"
@@ -19,17 +18,11 @@ interface Kpi {
   iconBg: string
   iconColor: string
   footer: ReactNode
-}
-
-function countTodayChanges(changes: { changed_at: string }[]) {
-  const startOfDay = new Date()
-  startOfDay.setHours(0, 0, 0, 0)
-  return changes.filter((c) => new Date(c.changed_at) >= startOfDay).length
+  emphasis?: "danger" | "warning"
 }
 
 export function KpiRow() {
   const summary = useDashboardSummary()
-  const recentChanges = useRateChanges(1, 100)
   const gatewayToday = useGatewayUsageStatsToday()
 
   const data = summary.data
@@ -41,7 +34,8 @@ export function KpiRow() {
   const totalCost = data?.total_cost ?? 0
   const lowest = data?.lowest_balance ?? null
 
-  const todayChangeCount = countTodayChanges(recentChanges.data?.items ?? [])
+  // 今日变动数由 summary 直接下发（服务端 COUNT），不再拉 100 条变更记录前端过滤
+  const todayChangeCount = data?.today_rate_change_count ?? 0
 
   const todayTokens = gatewayToday.data?.total_tokens ?? 0
   const todayInput = gatewayToday.data?.total_input_tokens ?? 0
@@ -49,13 +43,38 @@ export function KpiRow() {
 
   const kpis: Kpi[] = [
     {
+      label: "渠道状态",
+      value: (
+        <span>
+          {active}
+          <span className="mx-1 text-base font-normal text-muted-foreground sm:text-lg">{"/"}</span>
+          <span className="text-base font-normal text-muted-foreground sm:text-lg">{total}</span>
+        </span>
+      ),
+      icon: MessageSquare,
+      iconBg: failed > 0 ? "bg-danger/10" : "bg-success/10",
+      iconColor: failed > 0 ? "text-danger" : "text-success",
+      footer: (
+        <span className="text-muted-foreground">
+          <span className="font-medium text-success">{active} 健康</span>
+          {failed > 0 ? (
+            <>
+              {" · "}
+              <span className="font-medium text-danger">{failed} 采集失败</span>
+            </>
+          ) : null}
+        </span>
+      ),
+      emphasis: failed > 0 ? "danger" : undefined,
+    },
+    {
       label: "总余额",
       value: money(totalBalance),
       icon: DollarSign,
       iconBg: "bg-brand/10",
       iconColor: "text-brand",
       footer: lowest ? (
-        <span className="text-muted-foreground">
+        <span className="text-pretty text-muted-foreground">
           {"最低："}
           <span className="font-medium text-foreground">{lowest.name}</span>
           {" "}
@@ -76,6 +95,23 @@ export function KpiRow() {
           {todayTotalCost > 0 ? "按实际扣费统计" : "今日暂无消费"}
         </span>
       ),
+    },
+    {
+      label: "今日倍率变动",
+      value: (
+        <span className={cn(todayChangeCount > 0 ? "text-danger" : "text-foreground")}>
+          {todayChangeCount}
+        </span>
+      ),
+      icon: ArrowUpRight,
+      iconBg: todayChangeCount > 0 ? "bg-danger/10" : "bg-muted",
+      iconColor: todayChangeCount > 0 ? "text-danger" : "text-muted-foreground",
+      footer: (
+        <span className="text-muted-foreground">
+          {todayChangeCount > 0 ? `检测到 ${todayChangeCount} 次变动` : "今日无变动"}
+        </span>
+      ),
+      emphasis: todayChangeCount > 0 ? "warning" : undefined,
     },
     {
       label: "累计消费",
@@ -103,63 +139,27 @@ export function KpiRow() {
         </span>
       ),
     },
-    {
-      label: "渠道状态",
-      value: (
-        <span>
-          {active}
-          <span className="mx-1 text-lg font-normal text-muted-foreground">{"/"}</span>
-          <span className="text-lg font-normal text-muted-foreground">{total}</span>
-        </span>
-      ),
-      icon: MessageSquare,
-      iconBg: "bg-success/10",
-      iconColor: "text-success",
-      footer: (
-        <span className="text-muted-foreground">
-          <span className="text-success font-medium">{active} 健康</span>
-          {failed > 0 ? (
-            <>
-              {" · "}
-              <span className="text-danger font-medium">{failed} 失败</span>
-            </>
-          ) : null}
-        </span>
-      ),
-    },
-    {
-      label: "今日倍率变动",
-      value: (
-        <span className={cn(todayChangeCount > 0 ? "text-danger" : "text-foreground")}>
-          {todayChangeCount}
-        </span>
-      ),
-      icon: ArrowUpRight,
-      iconBg: "bg-danger/10",
-      iconColor: "text-danger",
-      footer: (
-        <span className="text-muted-foreground">
-          {todayChangeCount > 0 ? `检测到 ${todayChangeCount} 次变动` : "今日无变动"}
-        </span>
-      ),
-    },
   ]
 
   return (
-    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-6">
+    <div className="grid grid-cols-2 gap-2.5 sm:gap-3 lg:grid-cols-3 2xl:grid-cols-6">
       {kpis.map((k) => (
         <Card
           key={k.label}
-          className="flex flex-row items-start justify-between gap-2 border border-border p-3 shadow-none sm:p-4"
+          className={cn(
+            "flex min-h-28 flex-row items-start justify-between gap-2 border border-border p-3 shadow-none sm:min-h-32 sm:p-4",
+            k.emphasis === "danger" && "border-danger/35 bg-danger/[0.025]",
+            k.emphasis === "warning" && "border-warning/35 bg-warning/[0.025]",
+          )}
         >
           <div className="flex min-w-0 flex-col">
             <span className="text-xs text-muted-foreground">{k.label}</span>
-            <p className="mt-1 text-xl font-bold tracking-tight text-foreground sm:text-2xl">{k.value}</p>
-            <p className="mt-1 min-w-0 truncate text-xs" title={typeof k.footer === "string" ? k.footer : undefined}>
+            <p className="mt-1 text-xl font-bold tracking-tight text-foreground tabular-nums sm:text-2xl">{k.value}</p>
+            <p className="mt-1 min-w-0 text-xs leading-4" title={typeof k.footer === "string" ? k.footer : undefined}>
               {k.footer}
             </p>
           </div>
-          <span className={cn("flex size-9 shrink-0 items-center justify-center rounded-xl sm:size-10", k.iconBg)}>
+          <span className={cn("hidden size-9 shrink-0 items-center justify-center rounded-lg min-[430px]:flex sm:size-10", k.iconBg)}>
             <k.icon className={cn("size-5", k.iconColor)} />
           </span>
         </Card>

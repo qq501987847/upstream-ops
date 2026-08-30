@@ -22,6 +22,13 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Switch } from "@/components/ui/switch"
 import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select"
+import {
   Table,
   TableBody,
   TableCell,
@@ -29,6 +36,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table"
+import { TableStateRow } from "@/components/table-state-row"
 import { Textarea } from "@/components/ui/textarea"
 import { copyText } from "@/lib/clipboard"
 import { cn } from "@/lib/utils"
@@ -59,21 +67,25 @@ export function ModelTestDialog({
   open,
   onOpenChange,
   modelTestTarget,
+  modelOptions,
   modelTestDialogResults,
   modelTesting,
   routeDrafts,
   channelNameByID,
   providerNameByID,
+  onModelSelect,
   onRunModelTest,
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
   modelTestTarget: GatewayModelListItem | null
+  modelOptions: GatewayModelListItem[]
   modelTestDialogResults: GatewayModelTestResult[]
   modelTesting: string | null
   routeDrafts: Partial<GatewayRoute>[]
   channelNameByID: Map<number, string>
   providerNameByID?: Map<number, string>
+  onModelSelect: (modelID: string) => void
   onRunModelTest: (routeID?: number) => void
 }) {
   return (
@@ -102,6 +114,33 @@ export function ModelTestDialog({
               "选择模型后测试可用性"
             )}
           </DialogDescription>
+          {modelOptions.length > 0 ? (
+            <div className="flex min-w-0 items-center gap-2 pt-1">
+              <Label className="shrink-0 text-xs">测试模型</Label>
+              <Select
+                value={modelTestTarget?.id ?? ""}
+                onValueChange={onModelSelect}
+              >
+                <SelectTrigger className="h-9 min-w-0 flex-1 sm:max-w-sm">
+                  <SelectValue placeholder="选择模型" />
+                </SelectTrigger>
+                <SelectContent>
+                  {modelOptions.map((model) => (
+                    <SelectItem key={model.id} value={model.id}>
+                      <span className="flex min-w-0 items-center gap-2">
+                        <code className="truncate">{model.id}</code>
+                        {model.source === "custom" ? (
+                          <Badge variant="secondary" className="shrink-0 text-[10px]">
+                            自定义
+                          </Badge>
+                        ) : null}
+                      </span>
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+          ) : null}
         </DialogHeader>
 
         {modelTestTarget ? (
@@ -592,11 +631,9 @@ export function ModelSyncResultDialog({
                     )
                   })}
                   {(modelSyncResult.routes ?? []).length === 0 && (
-                    <TableRow>
-                      <TableCell colSpan={4} className="text-center text-muted-foreground">
-                        组内无启用路由
-                      </TableCell>
-                    </TableRow>
+                    <TableStateRow colSpan={4} variant="empty">
+                      组内无启用路由
+                    </TableStateRow>
                   )}
                 </TableBody>
               </Table>
@@ -709,6 +746,53 @@ export function GroupFormDialog({
               <Label>启用组</Label>
             </div>
           )}
+
+          <div className="space-y-3 rounded-lg border border-border bg-muted/20 p-3">
+            <div className="text-sm font-medium">下游扣费方式</div>
+            <div className="grid gap-3 sm:grid-cols-[minmax(0,13rem)_minmax(0,1fr)] sm:items-end">
+              <div className="space-y-1">
+                <Label>计费模式</Label>
+                <Select
+                  value={groupForm.billing_mode}
+                  onValueChange={(value) =>
+                    setGroupForm({
+                      ...groupForm,
+                      billing_mode: value as GroupFormState["billing_mode"],
+                    })
+                  }
+                >
+                  <SelectTrigger>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="token" description="按模型输入/输出 token 单价计算">
+                      Token 计费
+                    </SelectItem>
+                    <SelectItem value="per_request" description="每个成功的客户端请求固定扣一次">
+                      按请求计费
+                    </SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="space-y-1">
+                <Label>每次价格（USD）</Label>
+                <Input
+                  type="number"
+                  min="0"
+                  step="0.0001"
+                  value={groupForm.per_request_price}
+                  disabled={groupForm.billing_mode !== "per_request"}
+                  onChange={(e) =>
+                    setGroupForm({ ...groupForm, per_request_price: e.target.value })
+                  }
+                  placeholder="例如 0.01"
+                />
+              </div>
+            </div>
+            <p className="text-[11px] leading-5 text-muted-foreground">
+              按请求模式使用这里的最终售价；上游倍率只影响路由排序，不会叠加到这笔固定扣费。内部重试/顺延的失败尝试不扣费。
+            </p>
+          </div>
 
           <div className="flex items-center justify-between gap-2 rounded-lg border border-border bg-muted/20 p-3">
             <div className="min-w-0 flex-1">
@@ -923,7 +1007,7 @@ export function KeyFormDialog({
         <DialogHeader>
           <DialogTitle>{editingKey ? "编辑密钥" : "创建密钥"}</DialogTitle>
           <DialogDescription>
-            配额为 0 表示不限制。IP 名单每行一个 IP 或 CIDR，保存为 JSON 数组。
+            配额与并发均可设为 0（不限）。IP 名单每行一个 IP 或 CIDR，保存为 JSON 数组。
           </DialogDescription>
         </DialogHeader>
         <div className="space-y-3">
@@ -942,6 +1026,20 @@ export function KeyFormDialog({
               value={keyForm.quota}
               onChange={(e) => setKeyForm({ ...keyForm, quota: e.target.value })}
             />
+          </div>
+          <div className="space-y-1">
+            <Label>并发上限（0=不限）</Label>
+            <Input
+              type="number"
+              min="0"
+              max="10000"
+              step="1"
+              value={keyForm.concurrency}
+              onChange={(e) => setKeyForm({ ...keyForm, concurrency: e.target.value })}
+            />
+            <p className="text-[11px] leading-4 text-muted-foreground">
+              同一密钥同时在途的推理请求数；流式响应到结束前一直占用一个名额。
+            </p>
           </div>
           {editingKey && (
             <>
@@ -1186,11 +1284,9 @@ export function DefaultsPriceDialog({
                   </TableRow>
                 ))}
                 {defaultPrices.length === 0 && (
-                  <TableRow>
-                    <TableCell colSpan={5} className="text-center text-muted-foreground">
-                      无匹配模型（可清空搜索后重试）
-                    </TableCell>
-                  </TableRow>
+                  <TableStateRow colSpan={5} variant="empty">
+                    无匹配模型（可清空搜索后重试）
+                  </TableStateRow>
                 )}
               </TableBody>
             </Table>

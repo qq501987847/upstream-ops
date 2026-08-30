@@ -105,7 +105,7 @@ func (s *AnthropicToResponsesStream) handleMessageStart(payload map[string]any) 
 		if id, ok := msg["id"].(string); ok && id != "" {
 			s.RespID = id
 		}
-		if m, ok := msg["model"].(string); ok && m != "" {
+		if m, ok := msg["model"].(string); ok && m != "" && s.Model == "" {
 			s.Model = m
 		}
 		if u, ok := msg["usage"].(map[string]any); ok {
@@ -563,7 +563,7 @@ func (s *ChatToResponsesStream) FeedData(data string) [][]byte {
 	if id, ok := payload["id"].(string); ok && id != "" {
 		s.RespID = id
 	}
-	if m, ok := payload["model"].(string); ok && m != "" {
+	if m, ok := payload["model"].(string); ok && m != "" && s.Model == "" {
 		s.Model = m
 	}
 	if u, ok := payload["usage"].(map[string]any); ok {

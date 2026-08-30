@@ -13,6 +13,34 @@ func TestRewriteModelInBody(t *testing.T) {
 	}
 }
 
+func TestReverseModelIDsComposesRouteAndGroupMappings(t *testing.T) {
+	route := map[string]string{"client-alias": "provider-alias"}
+	group := map[string]string{"provider-alias": "upstream-model"}
+	got := ReverseModelIDs("upstream-model", route, group)
+	if len(got) != 1 || got[0] != "client-alias" {
+		t.Fatalf("aliases=%v, want [client-alias]", got)
+	}
+}
+
+func TestReverseModelIDsFallsBackForWildcardOnly(t *testing.T) {
+	got := ReverseModelIDs("upstream-model", map[string]string{"*": "upstream-model"})
+	if len(got) != 1 || got[0] != "upstream-model" {
+		t.Fatalf("aliases=%v, want upstream fallback", got)
+	}
+}
+
+func TestReverseModelIDsKeepsDirectAliasAlongsideComposedAlias(t *testing.T) {
+	route := map[string]string{"client-alias": "provider-alias"}
+	group := map[string]string{
+		"provider-alias": "upstream-model",
+		"direct-alias":   "upstream-model",
+	}
+	got := ReverseModelIDs("upstream-model", route, group)
+	if len(got) != 2 || got[0] != "client-alias" || got[1] != "direct-alias" {
+		t.Fatalf("aliases=%v, want [client-alias direct-alias]", got)
+	}
+}
+
 func TestParseOpenAIUsage(t *testing.T) {
 	body := []byte(`{"usage":{"prompt_tokens":3,"completion_tokens":4}}`)
 	u := ParseOpenAIUsage(body)

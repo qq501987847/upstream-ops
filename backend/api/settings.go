@@ -79,6 +79,10 @@ func saveSettingsConfig(c *gin.Context, d *Deps) {
 	cfg.Proxy = in.Proxy
 	cfg.Upstream = in.Upstream.WithDefaults()
 	cfg.Gateway = in.Gateway.WithDefaults()
+	if err := cfg.ValidatePublicPortal(); err != nil {
+		fail(c, http.StatusBadRequest, err)
+		return
+	}
 
 	if err := config.Save(path, cfg); err != nil {
 		fail(c, http.StatusInternalServerError, err)

@@ -7,6 +7,7 @@ import (
 
 	"github.com/bejix/upstream-ops/backend/syncer"
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
 
 func registerUpstreamSync(g *gin.RouterGroup, d *Deps) {
@@ -26,8 +27,11 @@ func registerUpstreamSync(g *gin.RouterGroup, d *Deps) {
 	gp.GET("/sync-groups", func(c *gin.Context) { listUpstreamSyncGroups(c, d) })
 	gp.POST("/sync-groups", func(c *gin.Context) { createUpstreamSyncGroup(c, d) })
 	gp.PUT("/sync-groups/:id", func(c *gin.Context) { updateUpstreamSyncGroup(c, d) })
+	gp.POST("/sync-groups/:id/enable", func(c *gin.Context) { toggleUpstreamSyncGroup(c, d, true) })
+	gp.POST("/sync-groups/:id/disable", func(c *gin.Context) { toggleUpstreamSyncGroup(c, d, false) })
 	gp.DELETE("/sync-groups/:id", func(c *gin.Context) { deleteUpstreamSyncGroup(c, d) })
 	gp.POST("/sync-groups/:id/apply", func(c *gin.Context) { applyUpstreamSyncGroup(c, d) })
+	gp.POST("/sync-groups/:id/accounts/:account_id/health-check", func(c *gin.Context) { checkUpstreamSyncAccountHealth(c, d) })
 	gp.POST("/sync-groups/:id/delete-managed", func(c *gin.Context) { deleteUpstreamSyncManaged(c, d) })
 	gp.GET("/sync-groups/:id/logs", func(c *gin.Context) { listUpstreamSyncGroupLogs(c, d) })
 }
@@ -223,6 +227,20 @@ func updateUpstreamSyncGroup(c *gin.Context, d *Deps) {
 	c.JSON(http.StatusOK, gin.H{"data": item})
 }
 
+func toggleUpstreamSyncGroup(c *gin.Context, d *Deps, enabled bool) {
+	id, err := uintParam(c, "id")
+	if err != nil {
+		fail(c, http.StatusBadRequest, err)
+		return
+	}
+	item, err := d.UpstreamSync.SetSyncGroupEnabled(id, enabled)
+	if err != nil {
+		fail(c, http.StatusInternalServerError, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"data": item})
+}
+
 func deleteUpstreamSyncGroup(c *gin.Context, d *Deps) {
 	id, err := uintParam(c, "id")
 	if err != nil {
@@ -248,6 +266,29 @@ func applyUpstreamSyncGroup(c *gin.Context, d *Deps) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"data": log})
+}
+
+func checkUpstreamSyncAccountHealth(c *gin.Context, d *Deps) {
+	syncGroupID, err := uintParam(c, "id")
+	if err != nil {
+		fail(c, http.StatusBadRequest, err)
+		return
+	}
+	syncAccountID, err := uintParam(c, "account_id")
+	if err != nil {
+		fail(c, http.StatusBadRequest, err)
+		return
+	}
+	item, err := d.UpstreamSync.CheckSyncAccountHealth(c.Request.Context(), syncGroupID, syncAccountID)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			fail(c, http.StatusNotFound, err)
+			return
+		}
+		fail(c, http.StatusConflict, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"data": item})
 }
 
 func deleteUpstreamSyncManaged(c *gin.Context, d *Deps) {

@@ -137,6 +137,114 @@ func TestDashboardSummaryIncludesCosts(t *testing.T) {
 	}
 }
 
+func TestDashboardSummaryTodayRateChangeCount(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	db := openTestDB(t)
+	channels := storage.NewChannels(db)
+	rates := storage.NewRates(db)
+
+	old := 1.0
+	if err := rates.AppendChange(&storage.RateChangeLog{
+		ChannelID: 1,
+		ModelName: "g-today",
+		OldRatio:  &old,
+		NewRatio:  2.0,
+		ChangedAt: time.Now(),
+	}); err != nil {
+		t.Fatalf("append change today: %v", err)
+	}
+	if err := rates.AppendChange(&storage.RateChangeLog{
+		ChannelID: 1,
+		ModelName: "g-old",
+		OldRatio:  &old,
+		NewRatio:  3.0,
+		ChangedAt: time.Now().Add(-48 * time.Hour),
+	}); err != nil {
+		t.Fatalf("append change old: %v", err)
+	}
+
+	r := gin.New()
+	api := r.Group("/api")
+	registerDashboard(api, &Deps{Channels: channels, Rates: rates})
+
+	req := httptest.NewRequest(http.MethodGet, "/api/dashboard/summary", nil)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		Data struct {
+			TodayRateChangeCount int64 `json:"today_rate_change_count"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if resp.Data.TodayRateChangeCount != 1 {
+		t.Fatalf("today_rate_change_count = %d, want 1", resp.Data.TodayRateChangeCount)
+	}
+}
+
+func TestBatchChannelRates(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	db := openTestDB(t)
+	rates := storage.NewRates(db)
+	now := time.Now()
+	for _, snap := range []storage.RateSnapshot{
+		{ChannelID: 1, ModelName: "g1", Ratio: 1.5, LastSeenAt: now},
+		{ChannelID: 1, ModelName: "g2", Ratio: 2.0, LastSeenAt: now},
+		{ChannelID: 2, ModelName: "g3", Ratio: 0.8, LastSeenAt: now},
+		{ChannelID: 3, ModelName: "skip", Ratio: 9.9, LastSeenAt: now},
+	} {
+		s := snap
+		if _, err := rates.Upsert(&s, nil); err != nil {
+			t.Fatalf("upsert %s: %v", snap.ModelName, err)
+		}
+	}
+
+	r := gin.New()
+	api := r.Group("/api")
+	registerChannels(api, &Deps{Rates: rates})
+
+	req := httptest.NewRequest(http.MethodGet, "/api/channels/rates?ids=1,2,5", nil)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		Data map[string][]storage.RateSnapshot `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if len(resp.Data) != 3 {
+		t.Fatalf("groups = %d, want 3 (含空渠道)", len(resp.Data))
+	}
+	if len(resp.Data["1"]) != 2 || len(resp.Data["2"]) != 1 {
+		t.Fatalf("rates per channel = %d/%d, want 2/1", len(resp.Data["1"]), len(resp.Data["2"]))
+	}
+	if list, ok := resp.Data["5"]; !ok || len(list) != 0 {
+		t.Fatalf("channel 5 should be present with empty list, got %v (ok=%v)", list, ok)
+	}
+	if _, ok := resp.Data["3"]; ok {
+		t.Fatalf("channel 3 was not requested and must be absent")
+	}
+
+	// 非法 ids 直接 400
+	badReq := httptest.NewRequest(http.MethodGet, "/api/channels/rates?ids=1,abc", nil)
+	badRec := httptest.NewRecorder()
+	r.ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("bad ids status = %d, want 400", badRec.Code)
+	}
+}
+
 func TestNotificationsLogsPage(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 

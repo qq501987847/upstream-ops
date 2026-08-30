@@ -496,6 +496,7 @@ const captchaTypeLabel: Record<string, string> = {
   "2captcha": "2Captcha",
   anticaptcha: "AntiCaptcha",
   yescaptcha: "YesCaptcha",
+  cloakbrowser: "CloakBrowser（自建）",
 }
 
 export function CaptchaStatus() {
@@ -655,6 +656,7 @@ export function CaptchaStatus() {
 }
 
 function formatCaptchaBalance(c: CaptchaConfig) {
+  if (c.balance_unit === "local") return "自建 · 无额度"
   if (c.last_balance == null) return "余额 —"
   if (c.balance_unit === "points") return `${decimal(c.last_balance, 0)} 点`
   return money(c.last_balance, { precise: true })

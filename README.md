@@ -78,7 +78,7 @@ UpstreamOps focuses on these problems:
 - **First-token timeout** (optional): fail fast on the first byte when another route can still be tried.
 - User-Agent modes: `passthrough` / `group` / `custom`; admin model pull and probe fall back to the default UA.
 - Usage logs aligned with sub2api fields (endpoint, protocol, tokens including cache buckets, cost, latency, first-token latency, success/error detail) with list, stats, model filters, and cleanup.
-- Pricing: built-in unit prices (overridable) and `actual_cost = base_cost × account_billing_rate` (same conversion rules as upstream sync).
+- Billing supports two modes: token pricing (`tokens × model price × account billing rate`) or a group-level fixed USD price per successful request; failed retry/failover attempts are not charged again.
 - Runtime knobs (hot-reloadable `gateway` section in system settings): forward timeout, models cache TTL, temp pause, batch concurrency, usage error truncation, and more.
 - Admin UI: Dock **Request Gateway** (`/gateway`); management APIs under `/api/gateway/*` (admin auth required).
 
@@ -105,7 +105,7 @@ UpstreamOps focuses on these problems:
 - Supports account testing with a selected model; failed tests disable scheduling for that target account.
 - Supports name templates with `{同步分组ID}`, `{渠道ID}`, and `{源分组ID}` placeholders.
 - Supports manual apply, managed-object deletion, and paginated execution logs.
-- Enabled synchronization groups are reapplied after scheduled rate scans.
+- After scheduled rate scans, only enabled sync groups whose source channels had rate/structure changes are reapplied; within Apply, remote accounts whose key config (rate/priority/weight/etc.) is unchanged skip Update.
 - Synchronization group changes and apply results can trigger `upstream_sync_group_changed` notifications.
 
 ### Balance and Spending Monitoring
@@ -276,7 +276,7 @@ ADMIN_USERNAME=admin
 ADMIN_PASSWORD=replace-with-a-strong-password
 ```
 
-Docker pulls `ghcr.io/bejix/upstream-ops:${IMAGE_TAG:-latest}` by default. Configuration and data are stored in the host `data/` directory.
+Compose builds the image from this checkout by default (`IMAGE_TAG` only names the local image). Configuration and data are stored in the host `data/` directory, so the Docker instance and local development can share the same SQLite file.
 
 Start:
 
@@ -293,17 +293,24 @@ http://localhost:8080
 Default database file inside the container:
 
 ```text
-/app/data/upstream-ops.db
+/var/lib/upstream-ops/upstream-ops.db
 ```
 
 The host file is `data/upstream-ops.db`. Runtime system settings are persisted to `data/config.yaml`.
+The Compose service mounts that same directory twice at startup (one writable, one read-only) and refuses to start if the data path is not the persistent host mount. This prevents a restart from silently creating an empty SQLite database.
+
+### Use a prebuilt image (optional)
+
+To use a registry image instead of building locally, replace the `build:` block in
+`docker-compose.yml` with an `image:` entry and pin an explicit tag. Do not use an
+unreviewed `latest` image when the local schema or gateway behavior matters.
 
 ### Pin the Image Version
 
 The default image tag comes from `.env`:
 
 ```env
-IMAGE_TAG=latest
+IMAGE_TAG=pure
 ```
 
 For production, pin a specific version:
@@ -337,7 +344,7 @@ MYSQL_PORT=33069
 
 ```env
 HTTP_PORT=8080
-IMAGE_TAG=latest
+IMAGE_TAG=pure
 SERVER_MODE=release
 LOG_LEVEL=info
 ```
@@ -388,13 +395,21 @@ AUTH_TOKEN_SECRET=
 Backend:
 
 ```bash
-go run ./cmd/server
+# From the repository root; this is the same database mounted by Compose.
+DATABASE_PATH="$PWD/data/upstream-ops.db" go run ./cmd/server
 ```
 
 Default backend port:
 
 ```text
 8418
+```
+
+If `data/config.yaml` is the configuration you want to use, pass it explicitly
+and override its container-only database path:
+
+```bash
+DATABASE_PATH="$PWD/data/upstream-ops.db" go run ./cmd/server -config data/config.yaml
 ```
 
 Frontend:
@@ -454,6 +469,11 @@ gateway:
   usageErrorMsgRunes: 500
   usageErrorHeaderValueRunes: 8192
   usageErrorHeadersJSONBytes: 65536
+  # Public read-only portal; requires auth.enabled: true
+  publicPortalEnabled: false
+  publicModels: [] # model IDs allowed on the anonymous status page
+  publicBaseURL: "" # optional public API Base URL shown to Key holders
+  pointsPerUSD: 10000 # display conversion only: 1 USD = N points
 ```
 
 - `proxy.enabled`: enables global proxy.
@@ -464,6 +484,10 @@ gateway:
 - `upstream.timeoutSeconds`: upstream request timeout.
 - `upstream.userAgent`: upstream request `User-Agent` (also the default UA fallback for gateway admin model pull / probe).
 - `gateway.*`: request-gateway runtime knobs (forward timeout, models cache, temp pause, batch concurrency, usage error truncation, and more); hot-reloadable from system settings.
+- `gateway.publicPortalEnabled`: enables the anonymous status page and API-key-holder portal. It requires `auth.enabled=true`; save/apply/startup rejects the unsafe combination so the admin plane cannot be exposed accidentally.
+- `gateway.publicModels`: model-ID allowlist for the anonymous status page. Status uses passive aggregation from existing real requests and never adds probes.
+- `gateway.publicBaseURL`: optional public API Base URL shown in the holder portal for one-click copy. It must be an absolute `http(s)` URL; when empty, the portal asks the holder to contact the administrator.
+- `gateway.pointsPerUSD`: display conversion ratio only. Actual gateway quota and billing remain USD `quota / quota_used`; changing it recalculates displayed points and does not create a stored-value ledger.
 - When `proxy.enabled=false`, per-channel `proxy_enabled` settings do not take effect.
 
 Proxy test endpoint:
@@ -665,18 +689,20 @@ The request gateway aggregates multiple upstreams (monitored NewAPI/Sub2API chan
 | **Provider** | Gateway-managed base URL + API key + default billing ratio; no need to create a monitor channel first |
 | **Model map** | Client model name → upstream model name; group and route maps stack (route first, then group); `"*"` wildcard supported |
 | **Model list** | Exposed via `/v1/models`; modes: `auto` / `manual` / `hybrid` |
+| **Billing mode** | `token`: model token price × account billing ratio; `per_request`: fixed group-level USD price per successful request |
 
 ### Recommended setup
 
 1. **Prepare upstreams**
    - Option A: an existing monitored NewAPI/Sub2API channel and the source group to use.
    - Option B: create a **Provider** on the gateway page (base URL, key, protocol, default billing ratio).
+   - Important: accounts created by **Upstream Sync** are not automatically added as gateway routes. To send gateway traffic to a site, bind a Monitor route in the group, or add that target Sub2API as a Provider.
 2. **Create a gateway group**
-   Sort direction (ratio asc/desc), reorder-after-scan, retry/failover, optional first-token timeout, group UA.
+   Set sort direction (ratio asc/desc), reorder-after-scan, retry/failover, optional first-token timeout, group UA, and choose Token or fixed per-request billing with a USD/request price.
 3. **Add routes**
    Choose monitor or provider; set weight, ratio conversion, `upstream_protocol`, UA mode; optionally **Ensure upstream keys** (monitor routes only).
-4. **Models**
-   Configure group/route maps; use Preview / Sync / Probe to maintain the model list.
+4. **Models and pricing**
+   Use Preview / Sync to fetch upstream models, then add A→B maps at group or route level as needed. For token billing, confirm the built-in price or add a custom `$/MTok` override; fixed per-request billing does not need model prices.
 5. **Create a gateway key**
    Give clients the plaintext `sk-...` (shown once; use **Reveal** later).
 6. **Client**
@@ -699,11 +725,12 @@ Rules:
 - Key must be **active**; its group must be **active**.
 - If an IP allowlist is set, the request IP must match; if a denylist is set, a match rejects the request.
 - If `quota > 0`, requests are rejected when `quota_used >= quota`.
+- Token billing is `tokens × model price × account billing ratio`. Fixed per-request billing deducts the group `per_request_price` once for each final successful client request; failed retry/failover attempts are free.
 - Auth failures return an error body shaped for the client protocol (OpenAI / Anthropic).
 
 ### Public endpoints (no admin login)
 
-These paths are registered by the gateway and use a **gateway key** (separate from admin `/api/*`):
+These paths are registered by the gateway and are separate from admin `/api/*`. Data-plane endpoints use a **gateway key** unless explicitly marked anonymous:
 
 | Category | Paths |
 |----------|--------|
@@ -713,9 +740,32 @@ These paths are registered by the gateway and use a **gateway key** (separate fr
 | Responses | `POST /v1/responses`, `POST /v1/responses/*`; aliases `/responses`, `/backend-api/codex/responses` |
 | Anthropic | `POST /v1/messages`, `POST /v1/messages/count_tokens`; Antigravity prefix same as Messages |
 | Passthrough | embeddings / images / videos / alpha, etc.: rewrite model then forward upstream path (no chat↔messages conversion) |
-| Usage | `GET /v1/usage` (gateway key) |
+| Usage | `GET /v1/usage` (gateway key; sanitized summary) |
+| Anonymous status | `GET /v1/status` (requires `gateway.publicPortalEnabled`) |
+| Holder session | `POST` / `DELETE /v1/portal/session` (put Key only in `Authorization` or `X-API-Key` headers) |
+| Holder account | `GET /v1/portal/account` (short HttpOnly session or Key header) |
+| Holder model test | `GET /v1/portal/models` (short HttpOnly session or Key header; reads the saved group catalog without an upstream probe) |
 
 Streaming: body `stream: true` (or equivalent) uses SSE. Chat streams try to force `stream_options.include_usage` so the final frame can report usage.
+
+### Public read-only portal
+
+When `gateway.publicPortalEnabled=true`, the SPA provides two pages without an admin login:
+
+- `/status`: anonymous model status page. It only shows `gateway.publicModels`, four states (available/degraded/unavailable/unknown), a latency band, and last observed time.
+- `/portal`: an API Key holder enters their own Key and receives an 8-hour HttpOnly read-only session. It shows currently converted point balance, cumulative usage, per-model totals, and the latest 50 sanitized records.
+- The portal's "test models" action calls `GET /v1/portal/models`, which returns an OpenAI-compatible `list` for the current Key's saved group catalog. It does not initiate a live upstream `/v1/models` probe.
+
+The page never puts a Key in the URL, browser history, or localStorage. Programmatic access can use:
+
+```bash
+curl -s https://gateway.example.com/v1/portal/account \
+  -H 'Authorization: Bearer YOUR_API_KEY'
+```
+
+`/v1/portal/account` and compatible `/v1/usage` return only safe DTOs: no upstream URL, channel/provider, route, IP, user agent, request content, or upstream error body. Disabling a Key or its group revokes portal access immediately; an active Key with exhausted quota can still query its zero balance.
+
+Points are deliberately a display conversion in this first version: `1 USD = pointsPerUSD`. Changing the admin ratio recalculates both historical usage and current balance display; it is not a stored-value ledger.
 
 ### Request flow (summary)
 
@@ -899,6 +949,13 @@ Editable in `config.yaml` or system settings; **hot-reloads after Apply** (no pr
 | `usageErrorMsgRunes` | 500 | Max error summary runes |
 | `usageErrorHeaderValueRunes` | 8192 | Per error response-header value truncation |
 | `usageErrorHeadersJSONBytes` | 65536 | Max error headers JSON size |
+| `streamKeepaliveSeconds` | 15 | Downstream SSE keepalive interval after a stream is committed |
+| `streamIdleTimeoutSeconds` | 120 | Maximum upstream SSE idle period after the last valid event |
+| `streamMaxLineBytes` | 8388608 | Maximum size of one upstream SSE line |
+| `publicPortalEnabled` | false | Enables `/status`, `/portal`, and portal APIs; requires `auth.enabled=true` |
+| `publicModels` | `[]` | Anonymous status-page model allowlist |
+| `publicBaseURL` | `""` | Optional public API Base URL shown to Key holders |
+| `pointsPerUSD` | 10000 | Public point display ratio (1 USD = N points; does not change USD billing) |
 
 Note: `upstream.timeoutSeconds` mainly affects **monitor-side** calls to upstream sites (login, sync). Gateway forward timeout is `gateway.forwardTimeoutSeconds` — do not confuse the two.
 
@@ -1075,7 +1132,7 @@ Database connection, HTTP port, and log level still require restart.
 Default schedules:
 
 - Balance sync: every 15 minutes.
-- Rate sync: every 30 minutes.
+- Rate sync: every 10 minutes.
 - Enabled Sub2API synchronization groups: reapplied after rate sync.
 - Subscription usage check: runs with balance sync.
 - Captcha balance refresh: scheduled and manual refresh are supported.
@@ -1087,6 +1144,7 @@ Default retention:
 - Upstream synchronization logs: follow the monitor log retention period.
 - Balance snapshots: 90 days.
 - Notification logs: 90 days.
+- Gateway usage logs: 30 days (`gatewayUsageLogsDays`, one row per forward attempt; `0` disables cleanup).
 - Upstream announcements: controlled by announcement retention days. `0` disables cleanup.
 - Rate change logs are not cleaned by default.
 
