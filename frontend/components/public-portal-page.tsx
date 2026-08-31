@@ -371,37 +371,40 @@ function AccountSection({
   }
   if (!account) {
     return (
-      <section className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_minmax(0,0.9fr)]">
-        <Card className="border-border bg-card">
-          <CardContent className="p-5 sm:p-6">
-            <div className="flex items-start gap-3">
-              <span className="flex size-10 shrink-0 items-center justify-center bg-primary text-primary-foreground"><KeyRound className="size-4" /></span>
-              <div>
-                <h2 className="text-xl font-semibold">查询我的用量</h2>
+      <section className="space-y-5">
+        <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_minmax(0,0.9fr)]">
+          <Card className="border-border bg-card">
+            <CardContent className="p-5 sm:p-6">
+              <div className="flex items-start gap-3">
+                <span className="flex size-10 shrink-0 items-center justify-center bg-primary text-primary-foreground"><KeyRound className="size-4" /></span>
+                <div>
+                  <h2 className="text-xl font-semibold">查询我的用量</h2>
+                </div>
               </div>
-            </div>
-            <form className="mt-6 space-y-3" onSubmit={(event) => void onSubmit(event)}>
-              <label className="block space-y-2">
-                <span className="text-xs font-medium text-foreground">API Key</span>
-                <Input
-                  type="password"
-                  autoComplete="off"
-                  spellCheck={false}
-                  className="h-11 font-mono text-sm"
-                  placeholder="sk-…"
-                  value={apiKey}
-                  onChange={(event) => onAPIKeyChange(event.target.value)}
-                />
-              </label>
-              {error ? <p className="text-xs leading-5 text-destructive">{error}</p> : null}
-              <Button className="w-full" type="submit" disabled={submitting}>
-                {submitting ? <Loader2 className="size-4 animate-spin" /> : <ShieldCheck className="size-4" />}
-                {submitting ? "验证中…" : "安全查询"}
-              </Button>
-            </form>
-          </CardContent>
-        </Card>
-        <ConnectionCard baseURL={baseURL} apiKey={apiKey} authenticated={false} />
+              <form className="mt-6 space-y-3" onSubmit={(event) => void onSubmit(event)}>
+                <label className="block space-y-2">
+                  <span className="text-xs font-medium text-foreground">API Key</span>
+                  <Input
+                    type="password"
+                    autoComplete="off"
+                    spellCheck={false}
+                    className="h-11 font-mono text-sm"
+                    placeholder="sk-…"
+                    value={apiKey}
+                    onChange={(event) => onAPIKeyChange(event.target.value)}
+                  />
+                </label>
+                {error ? <p className="text-xs leading-5 text-destructive">{error}</p> : null}
+                <Button className="w-full" type="submit" disabled={submitting}>
+                  {submitting ? <Loader2 className="size-4 animate-spin" /> : <ShieldCheck className="size-4" />}
+                  {submitting ? "验证中…" : "安全查询"}
+                </Button>
+              </form>
+            </CardContent>
+          </Card>
+          <ConnectionCard baseURL={baseURL} apiKey={apiKey} authenticated={false} />
+        </div>
+        <ClientDownloadCard downloadURL={clientDownloadURL} fallbackURL={clientFallbackURL} />
       </section>
     )
   }
@@ -450,6 +453,56 @@ function AccountSection({
 
 function MetricCard({ icon, label, value, tone = "default" }: { icon: React.ReactNode; label: string; value: string; tone?: "default" | "primary" }) {
   return <Card className={cn("border-border bg-card", tone === "primary" && "border-primary/35")}><CardContent className="p-4"><div className="flex items-center gap-2 text-xs text-muted-foreground">{icon}{label}</div><p className="mt-4 tabular-nums font-[family-name:var(--font-display)] text-2xl tracking-[-0.025em] text-foreground">{value}</p></CardContent></Card>
+}
+
+function ClientDownloadCard({ downloadURL, fallbackURL }: { downloadURL: string; fallbackURL: string }) {
+  const normalizedDownloadURL = downloadURL.trim()
+  const normalizedFallbackURL = fallbackURL.trim()
+  const hasDownloadURL = Boolean(normalizedDownloadURL || normalizedFallbackURL)
+
+  return (
+    <Card className="border-border bg-card">
+      <CardContent className="p-5 sm:p-6">
+        <div className="flex items-start gap-3">
+          <span className="flex size-10 shrink-0 items-center justify-center bg-muted text-primary">
+            <Laptop className="size-5" />
+          </span>
+          <div className="min-w-0">
+            <h2 className="text-xl font-semibold">下载桌面客户端</h2>
+            <p className="mt-1 text-sm leading-6 text-muted-foreground">
+              支持 Windows 和 Linux；本站下载不可用时可使用 GitHub 备用入口。
+            </p>
+          </div>
+        </div>
+        <ClientDownloadLinks downloadURL={normalizedDownloadURL} fallbackURL={normalizedFallbackURL} />
+        {!hasDownloadURL ? <p className="mt-3 text-xs leading-5 text-muted-foreground">管理员尚未配置客户端下载地址。</p> : null}
+      </CardContent>
+    </Card>
+  )
+}
+
+function ClientDownloadLinks({ downloadURL, fallbackURL }: { downloadURL: string; fallbackURL: string }) {
+  if (!downloadURL && !fallbackURL) return null
+  return (
+    <div className="mt-5 flex flex-wrap items-center gap-3">
+      {downloadURL ? (
+        <Button asChild>
+          <a href={downloadURL} target="_blank" rel="noreferrer">
+            <Download className="size-4" />
+            本站下载
+          </a>
+        </Button>
+      ) : null}
+      {fallbackURL ? (
+        <Button asChild variant="outline">
+          <a href={fallbackURL} target="_blank" rel="noreferrer">
+            <Github className="size-4" />
+            GitHub 备用
+          </a>
+        </Button>
+      ) : null}
+    </div>
+  )
 }
 
 function ConnectionCard({
@@ -688,23 +741,8 @@ function ClientExportCard({
             />
           </div>
         ) : null}
-        <div className="mt-5 flex flex-wrap items-center gap-3">
-          {normalizedDownloadURL ? (
-            <Button asChild>
-              <a href={normalizedDownloadURL} target="_blank" rel="noreferrer">
-                <Download className="size-4" />
-                本站下载
-              </a>
-            </Button>
-          ) : null}
-          {normalizedFallbackURL ? (
-            <Button asChild variant="outline">
-              <a href={normalizedFallbackURL} target="_blank" rel="noreferrer">
-                <Github className="size-4" />
-                GitHub 备用
-              </a>
-            </Button>
-          ) : null}
+        <ClientDownloadLinks downloadURL={normalizedDownloadURL} fallbackURL={normalizedFallbackURL} />
+        <div className={cn("flex flex-wrap items-center gap-3", (normalizedDownloadURL || normalizedFallbackURL) ? "mt-3" : "mt-5")}>
           <Button
             type="button"
             variant="outline"
