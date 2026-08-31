@@ -60,7 +60,7 @@ var clientDownloadPageTemplate = template.Must(template.New("client-downloads").
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>UpstreamOps Client 下载</title>
+  <title>火灵连接器下载</title>
   <style>
     :root{color-scheme:light dark;font-family:Inter,"PingFang SC","Microsoft YaHei",sans-serif;background:#f5f6f7;color:#17191c}
     *{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;background:#f5f6f7}
@@ -76,8 +76,8 @@ var clientDownloadPageTemplate = template.Must(template.New("client-downloads").
 </head>
 <body>
   <main>
-    <h1>UpstreamOps Client</h1>
-    <p>选择与你的系统对应的安装包。</p>
+    <h1>火灵连接器</h1>
+    <p>选择与你的系统对应的安装包。安装后使用管理员提供的 Base URL 和 API Key 连接。</p>
     {{if .Artifacts}}<ul>{{range .Artifacts}}
       <li><div><span class="platform">{{.Platform}}</span><span class="meta">{{.FileName}} · {{.Size}}</span></div><a href="/downloads/upstreamops-client/{{.FileName}}">{{.Label}}</a></li>
     {{end}}</ul>{{else}}<p class="empty">本站安装包正在准备中，请使用门户中的 GitHub 备用下载。</p>{{end}}
