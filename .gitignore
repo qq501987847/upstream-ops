@@ -39,6 +39,11 @@ frontend/dist/
 frontend/.vite/
 frontend/.turbo/
 
+# Rust / Tauri client build artifacts
+clients/workbuddy-agent/src-tauri/target/
+clients/workbuddy-agent/src-tauri/gen/schemas/
+clients/workbuddy-agent/src-tauri/release-artifacts/
+
 # Embedded frontend dist — 仓库里只保留 .gitkeep 占位，
 # 真实 dist 在 docker build 阶段由 frontend-builder 填充。
 web/dist/*
@@ -71,4 +76,7 @@ docs/md
 
 # 本地调试产物
 .playwright-mcp/
+.local-data/
+graphify-out/
+**/__pycache__/
 NUL

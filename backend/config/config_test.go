@@ -92,9 +92,11 @@ func TestGatewayConfigWithDefaults(t *testing.T) {
 
 func TestGatewayPublicPortalConfigSafetyAndNormalization(t *testing.T) {
 	cfg := GatewayConfig{
-		PointsPerUSD:  0,
-		PublicModels:  []string{" gpt-4o ", "", "gpt-4o", " claude-sonnet "},
-		PublicBaseURL: " https://gateway.example.com/ ",
+		PointsPerUSD:            0,
+		PublicModels:            []string{" gpt-4o ", "", "gpt-4o", " claude-sonnet "},
+		PublicBaseURL:           " https://gateway.example.com/ ",
+		PublicClientDownloadURL: " https://downloads.example.com/client?os=windows ",
+		PublicClientFallbackURL: " https://github.com/example/project/releases/latest ",
 	}.WithDefaults()
 	if cfg.PointsPerUSD != DefaultGatewayPointsPerUSD {
 		t.Fatalf("points default = %v", cfg.PointsPerUSD)
@@ -105,6 +107,12 @@ func TestGatewayPublicPortalConfigSafetyAndNormalization(t *testing.T) {
 	if cfg.PublicBaseURL != "https://gateway.example.com" {
 		t.Fatalf("public base URL = %q", cfg.PublicBaseURL)
 	}
+	if cfg.PublicClientDownloadURL != "https://downloads.example.com/client?os=windows" {
+		t.Fatalf("public client download URL = %q", cfg.PublicClientDownloadURL)
+	}
+	if cfg.PublicClientFallbackURL != "https://github.com/example/project/releases/latest" {
+		t.Fatalf("public client fallback URL = %q", cfg.PublicClientFallbackURL)
+	}
 	if err := (Config{Gateway: GatewayConfig{PublicPortalEnabled: true}}).ValidatePublicPortal(); err == nil {
 		t.Fatal("public portal without admin auth should be rejected")
 	}
@@ -113,5 +121,17 @@ func TestGatewayPublicPortalConfigSafetyAndNormalization(t *testing.T) {
 	}
 	if err := (Config{Gateway: GatewayConfig{PublicBaseURL: "ftp://gateway.example.com"}}).ValidatePublicPortal(); err == nil {
 		t.Fatal("non-http public base URL should be rejected")
+	}
+	if err := (Config{Gateway: GatewayConfig{PublicClientDownloadURL: "javascript:alert(1)"}}).ValidatePublicPortal(); err == nil {
+		t.Fatal("non-http public client download URL should be rejected")
+	}
+	if err := (Config{Gateway: GatewayConfig{PublicClientDownloadURL: "https://user:pass@example.com/client"}}).ValidatePublicPortal(); err == nil {
+		t.Fatal("credential-bearing public client download URL should be rejected")
+	}
+	if err := (Config{Gateway: GatewayConfig{PublicClientFallbackURL: "file:///tmp/client"}}).ValidatePublicPortal(); err == nil {
+		t.Fatal("non-http public client fallback URL should be rejected")
+	}
+	if err := (Config{Gateway: GatewayConfig{PublicClientFallbackURL: "https://user:pass@example.com/release"}}).ValidatePublicPortal(); err == nil {
+		t.Fatal("credential-bearing public client fallback URL should be rejected")
 	}
 }

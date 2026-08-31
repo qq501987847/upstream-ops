@@ -1421,14 +1421,19 @@ export function GatewayPage() {
           routeID != null
             ? `可用 · ${items[0]?.label ?? ""} · ${items[0]?.latency_ms ?? 0}ms`
             : `全部可用 ${res.ok_count}/${res.total}`,
+          { description: "测试结果已写入使用记录" },
         )
       } else {
         toast.error(
           routeID != null
             ? `不可用 · ${items[0]?.error || items[0]?.status_code || "失败"}`
             : `部分失败 ${res.ok_count}/${res.total}`,
+          { description: "测试结果已写入使用记录" },
         )
       }
+      // 管理员测试不是客户端网关调用，后端不会触发使用记录 Tab 的自动刷新；
+      // 测试完成后主动重拉当前筛选，保证切到「使用记录」即可看到本次结果。
+      if (usageActivated) refreshUsage()
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "测试失败")
     } finally {

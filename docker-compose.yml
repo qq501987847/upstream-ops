@@ -18,6 +18,7 @@ services:
       # below and exits instead of creating an empty database if they differ.
       UPSTREAM_OPS_DATA_DIR: /var/lib/upstream-ops
       UPSTREAM_OPS_DATA_VERIFY_DIR: /run/upstream-ops-data-verify
+      UPSTREAM_OPS_CLIENT_DOWNLOAD_DIR: ${UPSTREAM_OPS_CLIENT_DOWNLOAD_DIR:-/var/lib/upstream-ops/client-downloads}
       SERVER_MODE: ${SERVER_MODE:-release}
       LOG_LEVEL: ${LOG_LEVEL:-info}
       APP_SECRET: ${APP_SECRET:?APP_SECRET is required, set it in .env}

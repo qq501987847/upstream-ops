@@ -403,6 +403,10 @@ export interface SystemGatewayConfig {
   publicModels: string[]
   /** 展示给 API Key 持有者的一键复制调用地址。 */
   publicBaseURL: string
+  /** 门户展示的桌面客户端下载页或安装包地址。 */
+  publicClientDownloadURL: string
+  /** 门户展示的桌面客户端备用下载地址，通常为 GitHub Release。 */
+  publicClientFallbackURL: string
   /** 展示折算比例：1 USD = N 积分；不改变真实 USD 配额。 */
   pointsPerUSD: number
 }
@@ -937,7 +941,12 @@ export interface GatewayModelTestResult {
   label: string
   requested_model: string
   upstream_model: string
+  model_mapping_chain?: string
   upstream_path?: string
+  /** 本次管理员探测实际请求的完整上游 URL。 */
+  upstream_url?: string
+  /** 可在使用记录中检索的网关 Request ID。 */
+  request_id?: string
   ok: boolean
   status_code: number
   latency_ms: number
@@ -1140,6 +1149,10 @@ export interface PublicGatewayStatusResponse {
   updated_at: string
   /** 管理员设置的公开 API Base URL。 */
   base_url: string
+  /** 管理员设置的桌面客户端下载页或安装包地址。 */
+  client_download_url?: string
+  /** 管理员设置的桌面客户端备用下载地址。 */
+  client_fallback_url?: string
   models: PublicGatewayStatusModel[]
 }
 
@@ -1150,6 +1163,47 @@ export interface PublicGatewayModelsResponse {
     id: string
     object: "model"
   }>
+}
+
+export interface PublicGatewayRequestDefaults {
+  stream: boolean
+  temperature?: number
+  top_p?: number
+  max_tokens?: number
+  reasoning_effort?: string
+}
+
+export interface PublicGatewayClientModel {
+  id: string
+  name: string
+  vendor: string
+  chat_completions_url: string
+  supports_tool_call: boolean
+  supports_images: boolean
+  defaults: PublicGatewayRequestDefaults
+}
+
+export interface PublicGatewayClientConfig {
+  object: "upstream_ops_client_config"
+  version: number
+  generated_at: string
+  base_url: string
+  api_key: string
+  key_name: string
+  key_prefix: string
+  points_per_usd: number
+  balance: PublicGatewayBalance
+  usage: PublicGatewayUsage
+  models: PublicGatewayClientModel[]
+  available_models: string[]
+  api: {
+    models: string
+    usage: string
+    chat_completions: string
+    responses: string
+    anthropic_messages: string
+  }
+  defaults: PublicGatewayRequestDefaults
 }
 
 export interface PublicGatewayBalance {

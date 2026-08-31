@@ -5,7 +5,11 @@ import {
   CircleAlert,
   Clock3,
   Copy,
+  Download,
+  FileJson,
+  Github,
   KeyRound,
+  Laptop,
   List,
   Loader2,
   LogOut,
@@ -19,11 +23,12 @@ import { Card, CardContent } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
 import type {
   PublicGatewayModelStatus,
+  PublicGatewayClientConfig,
   PublicGatewayModelsResponse,
   PublicGatewayPortalAccount,
   PublicGatewayStatusResponse,
 } from "@/lib/api-types"
-import { publicFetch, type PublicApiError } from "@/lib/public-api"
+import { publicDownload, publicFetch, type PublicApiError } from "@/lib/public-api"
 import { copyText } from "@/lib/clipboard"
 import { cn } from "@/lib/utils"
 import { relativeTime } from "@/lib/format"
@@ -96,6 +101,8 @@ export function PublicPortalPage() {
   const [accountLoading, setAccountLoading] = useState(view === "account")
   const [accountError, setAccountError] = useState<string | null>(null)
   const [apiKey, setAPIKey] = useState("")
+  // 保留在当前页面内存中，仅用于显式导出客户端配置；不写 localStorage、URL 或 Cookie。
+  const [sessionAPIKey, setSessionAPIKey] = useState("")
   const [submitting, setSubmitting] = useState(false)
   const [loggingOut, setLoggingOut] = useState(false)
 
@@ -165,6 +172,7 @@ export function PublicPortalPage() {
         method: "POST",
         headers: { Authorization: `Bearer ${key}` },
       })
+      setSessionAPIKey(key)
       setAPIKey("")
       const data = await loadAccount(true)
       if (!data) setAccountError("会话已创建，但暂时无法读取用量，请刷新后重试。")
@@ -188,6 +196,7 @@ export function PublicPortalPage() {
       await publicFetch("/v1/portal/session", { method: "DELETE" })
     } finally {
       setAccount(null)
+      setSessionAPIKey("")
       setAccountError(null)
       setLoggingOut(false)
     }
@@ -238,6 +247,8 @@ export function PublicPortalPage() {
           <AccountSection
             account={account}
             baseURL={status?.base_url ?? ""}
+            clientDownloadURL={status?.client_download_url ?? ""}
+            clientFallbackURL={status?.client_fallback_url ?? ""}
             loading={accountLoading}
             error={accountError}
             apiKey={apiKey}
@@ -247,6 +258,7 @@ export function PublicPortalPage() {
             onSubmit={createSession}
             onLogout={() => void logout()}
             onRefresh={() => void loadAccount()}
+            sessionAPIKey={sessionAPIKey}
           />
         ) : <StatusBoard status={status} error={statusError} loading={statusLoading} />}
       </div>
@@ -326,6 +338,8 @@ function StatusBoard({
 function AccountSection({
   account,
   baseURL,
+  clientDownloadURL,
+  clientFallbackURL,
   loading,
   error,
   apiKey,
@@ -335,9 +349,12 @@ function AccountSection({
   onSubmit,
   onLogout,
   onRefresh,
+  sessionAPIKey,
 }: {
   account: PublicGatewayPortalAccount | null
   baseURL: string
+  clientDownloadURL: string
+  clientFallbackURL: string
   loading: boolean
   error: string | null
   apiKey: string
@@ -347,6 +364,7 @@ function AccountSection({
   onSubmit: (event: React.FormEvent<HTMLFormElement>) => Promise<void>
   onLogout: () => void
   onRefresh: () => void
+  sessionAPIKey: string
 }) {
   if (loading && !account) {
     return <div className="min-h-48 border border-border bg-card p-6 text-sm text-muted-foreground">正在恢复只读会话…</div>
@@ -419,7 +437,13 @@ function AccountSection({
         </CardContent>
       </Card>
 
-      <ConnectionCard baseURL={baseURL} apiKey="" authenticated />
+      <ConnectionCard baseURL={baseURL} apiKey={sessionAPIKey} authenticated />
+      <ClientExportCard
+        baseURL={baseURL}
+        apiKey={sessionAPIKey}
+        downloadURL={clientDownloadURL}
+        fallbackURL={clientFallbackURL}
+      />
     </section>
   )
 }
@@ -553,6 +577,153 @@ function ConnectionCard({
             </p>
           </div>
         </div>
+      </CardContent>
+    </Card>
+  )
+}
+
+function ClientExportCard({
+  baseURL,
+  apiKey,
+  downloadURL,
+  fallbackURL,
+}: {
+  baseURL: string
+  apiKey: string
+  downloadURL: string
+  fallbackURL: string
+}) {
+  const [exporting, setExporting] = useState(false)
+  const [exportAPIKey, setExportAPIKey] = useState(apiKey)
+  const [exportMessage, setExportMessage] = useState<string | null>(null)
+  const [exportError, setExportError] = useState<string | null>(null)
+  const normalizedBaseURL = baseURL.trim().replace(/\/+$/, "")
+  const normalizedDownloadURL = downloadURL.trim()
+  const normalizedFallbackURL = fallbackURL.trim()
+  const rawExportKey = (apiKey || exportAPIKey).trim()
+
+  useEffect(() => {
+    if (apiKey) setExportAPIKey(apiKey)
+  }, [apiKey])
+
+  async function exportClientProfile() {
+    const rawKey = rawExportKey
+    setExportMessage(null)
+    setExportError(null)
+    if (!rawKey) {
+      setExportError("请先输入并验证 API Key；客户端配置会在本机保存该 Key。")
+      return
+    }
+    setExporting(true)
+    try {
+      const { blob, filename } = await publicDownload("/v1/portal/client-config", {
+        headers: { Authorization: `Bearer ${rawKey}` },
+      })
+      // 读取一次响应做结构校验，避免把错误页或代理提示下载成配置文件。
+      const profile = JSON.parse(await blob.text()) as Partial<PublicGatewayClientConfig>
+      if (
+        profile.object !== "upstream_ops_client_config" ||
+        !profile.base_url ||
+        !profile.api_key ||
+        !Array.isArray(profile.models)
+      ) {
+        throw new Error("配置文件格式不完整")
+      }
+      const downloadBlob = new Blob([JSON.stringify(profile, null, 2)], {
+        type: "application/json;charset=utf-8",
+      })
+      const href = URL.createObjectURL(downloadBlob)
+      const anchor = document.createElement("a")
+      anchor.href = href
+      anchor.download = filename || "upstreamops-client-profile.json"
+      document.body.appendChild(anchor)
+      anchor.click()
+      anchor.remove()
+      URL.revokeObjectURL(href)
+      setExportMessage(`已导出 ${profile.models.length} 个模型的客户端配置。`)
+      if (!apiKey) setExportAPIKey("")
+    } catch (error) {
+      const apiError = error as PublicApiError
+      setExportError(
+        apiError.status === 401
+          ? "API Key 无效或已停用，请重新验证。"
+          : apiError.status === 409
+            ? "管理员尚未设置公开 Base URL 或模型列表。"
+            : error instanceof Error
+              ? error.message
+              : "暂时无法导出客户端配置。",
+      )
+    } finally {
+      setExporting(false)
+    }
+  }
+
+  return (
+    <Card className="border-border bg-card">
+      <CardContent className="p-5 sm:p-6">
+        <div className="flex items-start gap-3">
+          <span className="flex size-10 shrink-0 items-center justify-center bg-muted text-primary">
+            <Laptop className="size-5" />
+          </span>
+          <div className="min-w-0">
+            <h2 className="text-xl font-semibold">桌面客户端</h2>
+            <p className="mt-1 text-sm leading-6 text-muted-foreground">
+              导出一次配置文件，在 UpstreamOps Client 中查看余额、请求次数和模型状态，再一键写入 WorkBuddy。
+            </p>
+          </div>
+        </div>
+        {!apiKey ? (
+          <div className="mt-5 max-w-md space-y-2">
+            <label htmlFor="client-export-api-key" className="text-xs font-medium text-foreground">
+              再次输入 API Key
+            </label>
+            <Input
+              id="client-export-api-key"
+              type="password"
+              value={exportAPIKey}
+              autoComplete="off"
+              spellCheck={false}
+              placeholder="sk-..."
+              onChange={(event) => setExportAPIKey(event.target.value)}
+            />
+          </div>
+        ) : null}
+        <div className="mt-5 flex flex-wrap items-center gap-3">
+          {normalizedDownloadURL ? (
+            <Button asChild>
+              <a href={normalizedDownloadURL} target="_blank" rel="noreferrer">
+                <Download className="size-4" />
+                本站下载
+              </a>
+            </Button>
+          ) : null}
+          {normalizedFallbackURL ? (
+            <Button asChild variant="outline">
+              <a href={normalizedFallbackURL} target="_blank" rel="noreferrer">
+                <Github className="size-4" />
+                GitHub 备用
+              </a>
+            </Button>
+          ) : null}
+          <Button
+            type="button"
+            variant="outline"
+            disabled={exporting || !normalizedBaseURL || !rawExportKey}
+            onClick={() => void exportClientProfile()}
+            title={!normalizedBaseURL ? "管理员尚未设置公开 Base URL" : !rawExportKey ? "请输入 API Key" : "下载本地客户端导入文件"}
+          >
+            {exporting ? <Loader2 className="size-4 animate-spin" /> : <Download className="size-4" />}
+            {exporting ? "导出中…" : "导出客户端配置"}
+          </Button>
+          <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
+            <FileJson className="size-3.5" /> JSON 配置文件
+          </span>
+        </div>
+        {exportMessage ? <p className="mt-3 text-xs leading-5 text-success">{exportMessage}</p> : null}
+        {exportError ? <p className="mt-3 text-xs leading-5 text-destructive">{exportError}</p> : null}
+        <p className="mt-3 text-xs leading-5 text-muted-foreground">
+          配置文件包含可调用 Key，请只导入到自己的客户端，不要上传或转发。
+        </p>
       </CardContent>
     </Card>
   )

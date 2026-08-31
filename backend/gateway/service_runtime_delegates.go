@@ -122,6 +122,26 @@ func (s *Service) HandlePortalModels(c *gin.Context) {
 	s.runtime().HandlePortalModels(c)
 }
 
+// HandlePortalClientConfig 导出本地客户端所需的配置、模型和用量快照。
+func (s *Service) HandlePortalClientConfig(c *gin.Context) {
+	s.runtime().HandlePortalClientConfig(c)
+}
+
+// HandlePortalWorkBuddy 导出当前 API Key 所属组的 WorkBuddy models.json。
+func (s *Service) HandlePortalWorkBuddy(c *gin.Context) {
+	s.runtime().HandlePortalWorkBuddy(c)
+}
+
+// HandleClientDownloadIndex 展示本站客户端安装包列表。
+func (s *Service) HandleClientDownloadIndex(c *gin.Context) {
+	s.runtime().HandleClientDownloadIndex(c)
+}
+
+// HandleClientDownloadArtifact 下载白名单中的本站客户端安装包。
+func (s *Service) HandleClientDownloadArtifact(c *gin.Context) {
+	s.runtime().HandleClientDownloadArtifact(c)
+}
+
 // HandleResponsesWebSocket 处理 Responses WebSocket（能力探测/占位）。
 func (s *Service) HandleResponsesWebSocket(c *gin.Context) {
 	s.runtime().HandleResponsesWebSocket(c)

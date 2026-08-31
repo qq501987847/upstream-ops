@@ -285,6 +285,16 @@ export function ModelsPanel({
                                     {tr.upstream_path ? (
                                       <div>路径：{tr.upstream_path}</div>
                                     ) : null}
+                                    {tr.upstream_url ? (
+                                      <div className="break-all">
+                                        实际请求：{tr.upstream_url}
+                                      </div>
+                                    ) : null}
+                                    {tr.request_id ? (
+                                      <div className="break-all font-mono">
+                                        Request ID：{tr.request_id}
+                                      </div>
+                                    ) : null}
                                     {tr.status_code ? (
                                       <div>HTTP {tr.status_code}</div>
                                     ) : null}

@@ -419,14 +419,15 @@ func (a *AdminService) probeRouteModel(
 	route storage.GatewayRoute,
 	requestedModel string,
 	groupMapping map[string]string,
-) ModelTestResult {
+) (res ModelTestResult) {
+	startedAt := time.Now()
 	routeMapping := ParseModelMapping(route.ModelMappingJSON)
-	upstreamModel, _ := ResolveModel(requestedModel, routeMapping, groupMapping)
+	upstreamModel, mappingChain := ResolveModel(requestedModel, routeMapping, groupMapping)
 	if upstreamModel == "" {
 		upstreamModel = requestedModel
 	}
 	kind := route.NormalizeSourceKind()
-	res := ModelTestResult{
+	res = ModelTestResult{
 		RouteID:           route.ID,
 		SourceKind:        kind,
 		ChannelID:         route.SourceChannelID,
@@ -435,12 +436,40 @@ func (a *AdminService) probeRouteModel(
 		SourceGroupName:   strings.TrimSpace(route.SourceGroupName),
 		RequestedModel:    requestedModel,
 		UpstreamModel:     upstreamModel,
+		ModelMappingChain: mappingChain,
+		RequestID:         a.Service.newRequestID(),
 	}
 
-	target, err := a.resolveUpstreamTarget(&route)
+	var (
+		target          *upstreamTarget
+		errInfo         usageErrorInfo
+		respHeaders     http.Header
+		respBody        []byte
+		firstTokenMS    *int64
+		upstreamKind    protocol.Kind
+		protocolChanged bool
+		upstreamPath    string
+	)
+	defer func() {
+		if res.LatencyMS <= 0 {
+			res.LatencyMS = time.Since(startedAt).Milliseconds()
+		}
+		a.recordModelTestUsage(
+			group, &route, target, res, errInfo, firstTokenMS, startedAt,
+			protocol.KindOpenAIChat, upstreamKind, protocolChanged, upstreamPath,
+		)
+	}()
+
+	var err error
+	target, err = a.resolveUpstreamTarget(&route)
 	if err != nil {
 		res.Error = err.Error()
 		res.Label = fmt.Sprintf("route#%d", route.ID)
+		errInfo = usageErrorInfo{
+			Type:    "config",
+			Summary: err.Error(),
+			Detail:  fmt.Sprintf("model test configuration error\nroute_id: %d\nerror: %s\n", route.ID, err.Error()),
+		}
 		return res
 	}
 	// 模型测试：组+路由 UA；无客户端，空则用默认 UA（与拉模型一致）
@@ -462,30 +491,39 @@ func (a *AdminService) probeRouteModel(
 			routeProto = p
 		}
 	}
-	upstreamKind := protocol.ResolveUpstream(routeProto, inbound, upstreamModel)
+	upstreamKind = protocol.ResolveUpstream(routeProto, inbound, upstreamModel)
 	// 探测 body 统一用 chat 形态，再按上游协议转换
 	chatBody := []byte(fmt.Sprintf(
 		`{"model":%q,"max_tokens":1,"messages":[{"role":"user","content":"ping"}],"stream":false}`,
 		upstreamModel,
 	))
-	body, path, _, convErr := a.prepareUpstreamRequest(chatBody, inbound, upstreamKind, upstreamModel, false, "/v1/chat/completions")
+	body, path, converted, convErr := a.prepareUpstreamRequest(chatBody, inbound, upstreamKind, upstreamModel, false, "/v1/chat/completions")
 	if convErr != nil {
 		res.Error = "protocol convert: " + convErr.Error()
+		errInfo = usageErrorInfo{
+			Type:    "internal",
+			Summary: res.Error,
+			Detail:  fmt.Sprintf("model test protocol conversion error\nroute_id: %d\nerror: %s\n", route.ID, convErr.Error()),
+		}
 		return res
 	}
-	res.UpstreamPath = path
+	protocolChanged = converted
+	upstreamPath = path
+	res.UpstreamPath = upstreamPath
+	res.UpstreamURL = strings.TrimRight(target.BaseURL, "/") + upstreamPath
 
 	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 	defer cancel()
 	start := time.Now()
 	// 探测不走 gin 客户端上下文写回，使用空 Header（UA 由 target.UserAgentOverride 注入）
-	status, _, respBody, _, fwdErr := a.forwardOnce(
+	status, respHeaders, respBody, firstTokenMS, fwdErr := a.forwardOnce(
 		ctx, &gin.Context{}, target, path, http.MethodPost, http.Header{}, body, false, upstreamKind, 0,
 	)
 	res.LatencyMS = time.Since(start).Milliseconds()
 	res.StatusCode = status
 	if fwdErr != nil {
-		res.Error = fwdErr.Error()
+		errInfo = a.Service.buildUpstreamErrorInfo(fwdErr, status, respHeaders, respBody, res.UpstreamURL, http.MethodPost)
+		res.Error = errInfo.Summary
 		return res
 	}
 	// 2xx 视为可用；部分上游对 max_tokens=1 仍可能 400（参数限制），但 401/403/404/5xx 明确不可用
@@ -493,7 +531,8 @@ func (a *AdminService) probeRouteModel(
 		res.OK = true
 		return res
 	}
-	// 业务层错误：尽量截取上游 message
+	// 业务层错误：尽量截取上游 message；完整详情由使用记录保存。
+	errInfo = a.Service.buildUpstreamErrorInfo(nil, status, respHeaders, respBody, res.UpstreamURL, http.MethodPost)
 	msg := a.truncateProbeError(respBody, 240)
 	if msg == "" {
 		msg = fmt.Sprintf("upstream status %d", status)
@@ -515,6 +554,109 @@ func (a *AdminService) probeRouteModel(
 	// 其它 4xx：仍记失败，但错误信息保留供排查
 	res.OK = false
 	return res
+}
+
+// recordModelTestUsage 把管理端模型探测写入同一份使用记录，便于和真实网关请求
+// 按 Request ID 对照排障。管理员探测没有下游 Key，因此 GatewayKeyID 固定为 0，
+// 且所有 token / cost 都保持 0，不会扣除任何额度。
+func (a *AdminService) recordModelTestUsage(
+	group *storage.GatewayGroup,
+	route *storage.GatewayRoute,
+	target *upstreamTarget,
+	result ModelTestResult,
+	errInfo usageErrorInfo,
+	firstTokenMS *int64,
+	startedAt time.Time,
+	inboundKind protocol.Kind,
+	upstreamKind protocol.Kind,
+	protocolChanged bool,
+	upstreamPath string,
+) {
+	if a == nil || a.Service == nil || a.Usage == nil || group == nil || route == nil {
+		return
+	}
+	channelID := route.SourceChannelID
+	providerID := route.GatewayProviderID
+	providerName := ""
+	if target != nil {
+		if target.Channel != nil {
+			channelID = target.Channel.ID
+		}
+		if target.Provider != nil {
+			providerID = target.Provider.ID
+			providerName = target.Provider.Name
+		}
+	}
+	requestID := strings.TrimSpace(result.RequestID)
+	if requestID == "" {
+		requestID = a.Service.newRequestID()
+	}
+	upstreamURL := strings.TrimSpace(result.UpstreamURL)
+	if upstreamURL == "" && target != nil && strings.TrimSpace(upstreamPath) != "" {
+		upstreamURL = strings.TrimRight(target.BaseURL, "/") + upstreamPath
+	}
+	errorSummary := strings.TrimSpace(errInfo.Summary)
+	if errorSummary == "" && !result.OK {
+		errorSummary = strings.TrimSpace(result.Error)
+	}
+	errorDetail := errInfo.Detail
+	if errorDetail == "" && !result.OK {
+		errorDetail = fmt.Sprintf(
+			"model test error\nmethod: %s\nurl: %s\nstatus: %d\n",
+			http.MethodPost, upstreamURL, result.StatusCode,
+		)
+	}
+	durationMS := result.LatencyMS
+	if durationMS < 0 {
+		durationMS = 0
+	}
+	createdAt := startedAt
+	if createdAt.IsZero() {
+		createdAt = time.Now()
+	}
+	item := &storage.GatewayUsageLog{
+		GatewayGroupID:        group.ID,
+		GatewayKeyID:          0,
+		RouteID:               route.ID,
+		ChannelID:             channelID,
+		GatewayProviderID:     providerID,
+		ProviderName:          providerName,
+		SourceAPIKeyID:        route.SourceAPIKeyID,
+		SourceAPIKeyName:      strings.TrimSpace(route.SourceAPIKeyName),
+		SourceGroupID:         route.SourceGroupID,
+		SourceGroupName:       strings.TrimSpace(route.SourceGroupName),
+		RequestID:             requestID,
+		Attempt:               1,
+		AttemptKind:           "test",
+		RequestedModel:        result.RequestedModel,
+		UpstreamModel:         result.UpstreamModel,
+		ModelMappingChain:     result.ModelMappingChain,
+		InboundEndpoint:       "/v1/chat/completions",
+		UpstreamEndpoint:      upstreamPath,
+		InboundProtocol:       string(inboundKind),
+		UpstreamProtocol:      string(upstreamKind),
+		ProtocolConverted:     protocolChanged,
+		RequestType:           storage.GatewayRequestTypeModelTest,
+		BillingMode:           storage.GatewayBillingModeToken,
+		RateMultiplier:        1,
+		BillingRateMultiplier: 1,
+		AccountRateMultiplier: 1,
+		Stream:                false,
+		StatusCode:            result.StatusCode,
+		Success:               result.OK,
+		ErrorMessage:          a.Service.truncateRunes(errorSummary, 500),
+		ErrorType:             errInfo.Type,
+		ErrorDetail:           errorDetail,
+		UpstreamURL:           upstreamURL,
+		UpstreamErrorBody:     errInfo.UpstreamBody,
+		UpstreamErrorHeaders:  errInfo.UpstreamHeaders,
+		DurationMS:            durationMS,
+		FirstTokenMS:          firstTokenMS,
+		CreatedAt:             createdAt,
+	}
+	if err := a.Usage.Create(item); err != nil && a.Log != nil {
+		a.Log.Warn("write model test usage log failed", "request_id", requestID, "route_id", route.ID, "err", err)
+	}
 }
 
 func (a *AdminService) invalidateModelsCache(groupID uint) {

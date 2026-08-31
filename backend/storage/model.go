@@ -630,6 +630,9 @@ const (
 	GatewayRequestTypeUnknown = 0
 	GatewayRequestTypeSync    = 1
 	GatewayRequestTypeStream  = 2
+	// GatewayRequestTypeModelTest 是管理员在模型配置页发起的上游探测。
+	// 这类记录不绑定下游 Key，也不参与额度扣除，但会进入管理端使用记录供排障。
+	GatewayRequestTypeModelTest = 3
 
 	// GatewayBillingModeToken 按实际 token 用量计费。
 	GatewayBillingModeToken = "token"

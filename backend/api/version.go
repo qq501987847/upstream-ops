@@ -17,8 +17,8 @@ import (
 )
 
 const (
-	githubRepoURL              = "https://github.com/bejix/upstream-ops"
-	defaultGitHubLatestRelease = "https://api.github.com/repos/bejix/upstream-ops/releases/latest"
+	githubRepoURL              = "https://github.com/qq501987847/upstream-ops"
+	defaultGitHubLatestRelease = "https://api.github.com/repos/qq501987847/upstream-ops/releases/latest"
 )
 
 var (

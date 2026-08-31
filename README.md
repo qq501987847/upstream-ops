@@ -316,7 +316,7 @@ IMAGE_TAG=pure
 For production, pin a specific version:
 
 ```env
-IMAGE_TAG=v0.0.7
+IMAGE_TAG=v0.0.10
 ```
 
 ## MySQL Deployment
@@ -473,6 +473,8 @@ gateway:
   publicPortalEnabled: false
   publicModels: [] # model IDs allowed on the anonymous status page
   publicBaseURL: "" # optional public API Base URL shown to Key holders
+  publicClientDownloadURL: "" # primary/self-hosted desktop download page
+  publicClientFallbackURL: "" # optional fallback, normally GitHub Releases
   pointsPerUSD: 10000 # display conversion only: 1 USD = N points
 ```
 
@@ -487,6 +489,8 @@ gateway:
 - `gateway.publicPortalEnabled`: enables the anonymous status page and API-key-holder portal. It requires `auth.enabled=true`; save/apply/startup rejects the unsafe combination so the admin plane cannot be exposed accidentally.
 - `gateway.publicModels`: model-ID allowlist for the anonymous status page. Status uses passive aggregation from existing real requests and never adds probes.
 - `gateway.publicBaseURL`: optional public API Base URL shown in the holder portal for one-click copy. It must be an absolute `http(s)` URL; when empty, the portal asks the holder to contact the administrator.
+- `gateway.publicClientDownloadURL`: primary desktop download URL shown after a holder signs in; for self-hosting, point it at `/downloads/upstreamops-client` on this service.
+- `gateway.publicClientFallbackURL`: optional fallback download URL, normally the repository's GitHub Releases page.
 - `gateway.pointsPerUSD`: display conversion ratio only. Actual gateway quota and billing remain USD `quota / quota_used`; changing it recalculates displayed points and does not create a stored-value ledger.
 - When `proxy.enabled=false`, per-channel `proxy_enabled` settings do not take effect.
 
@@ -745,6 +749,8 @@ These paths are registered by the gateway and are separate from admin `/api/*`. 
 | Holder session | `POST` / `DELETE /v1/portal/session` (put Key only in `Authorization` or `X-API-Key` headers) |
 | Holder account | `GET /v1/portal/account` (short HttpOnly session or Key header) |
 | Holder model test | `GET /v1/portal/models` (short HttpOnly session or Key header; reads the saved group catalog without an upstream probe) |
+| Desktop profile | `GET /v1/portal/client-config` (raw Key header required; credential-bearing JSON, never cookie-only) |
+| WorkBuddy export | `POST /v1/portal/workbuddy` (raw Key header required; documented `models.json` shape) |
 
 Streaming: body `stream: true` (or equivalent) uses SSE. Chat streams try to force `stream_options.include_usage` so the final frame can report usage.
 
@@ -753,8 +759,9 @@ Streaming: body `stream: true` (or equivalent) uses SSE. Chat streams try to for
 When `gateway.publicPortalEnabled=true`, the SPA provides two pages without an admin login:
 
 - `/status`: anonymous model status page. It only shows `gateway.publicModels`, four states (available/degraded/unavailable/unknown), a latency band, and last observed time.
-- `/portal`: an API Key holder enters their own Key and receives an 8-hour HttpOnly read-only session. It shows currently converted point balance, cumulative usage, per-model totals, and the latest 50 sanitized records.
+- `/portal`: an API Key holder enters their own Key and receives an 8-hour HttpOnly read-only session. It shows the converted point balance, cumulative and recent request counts, the visible model catalog, and sanitized request records.
 - The portal's "test models" action calls `GET /v1/portal/models`, which returns an OpenAI-compatible `list` for the current Key's saved group catalog. It does not initiate a live upstream `/v1/models` probe.
+- The desktop export calls `GET /v1/portal/client-config` with the original Key again. The response includes that live credential by design, uses `Cache-Control: no-store`, and cannot be obtained from the HttpOnly portal cookie alone.
 
 The page never puts a Key in the URL, browser history, or localStorage. Programmatic access can use:
 
@@ -766,6 +773,23 @@ curl -s https://gateway.example.com/v1/portal/account \
 `/v1/portal/account` and compatible `/v1/usage` return only safe DTOs: no upstream URL, channel/provider, route, IP, user agent, request content, or upstream error body. Disabling a Key or its group revokes portal access immediately; an active Key with exhausted quota can still query its zero balance.
 
 Points are deliberately a display conversion in this first version: `1 USD = pointsPerUSD`. Changing the admin ratio recalculates both historical usage and current balance display; it is not a stored-value ledger.
+
+### UpstreamOps Client and WorkBuddy
+
+The Tauri desktop client lives in `clients/workbuddy-agent`. It can connect with the public Base URL and a gateway Key or import the JSON profile downloaded from `/portal`. It refreshes point balance, cumulative and 24-hour request counts, the Key-visible model list, anonymous model status, vision capability, and conservative request defaults. Administrators can expose both a self-hosted installer page with `gateway.publicClientDownloadURL` and a GitHub fallback with `gateway.publicClientFallbackURL`.
+
+The server exposes only two fixed self-hosted artifact names and supports HTTP Range requests:
+
+```text
+<config directory>/client-downloads/UpstreamOps-Client-linux-amd64.AppImage
+<config directory>/client-downloads/UpstreamOps-Client-windows-x64-setup.exe
+```
+
+Set `UPSTREAM_OPS_CLIENT_DOWNLOAD_DIR` to override that directory. Installer binaries stay in the runtime data volume and are intentionally not committed to Git.
+
+The WorkBuddy action merges the current models into `~/.workbuddy/models.json` (or `%USERPROFILE%\.workbuddy\models.json` on Windows). It writes the complete OpenAI Chat Completions URL required by WorkBuddy, preserves unrelated models and unknown JSON fields, and creates `models.json.bak-<timestamp>` before replacing an existing file. WorkBuddy's custom model format currently consumes the OpenAI-compatible Chat endpoint; the gateway's Responses, Anthropic, and Gemini support remains available to clients that speak those protocols directly.
+
+Build and platform notes are in `clients/workbuddy-agent/README.md`. Both the downloaded profile and WorkBuddy file contain the API Key in plaintext because that is the WorkBuddy configuration contract; keep them local and private.
 
 ### Request flow (summary)
 

@@ -30,6 +30,8 @@ const (
 	publicPortalRateWindowDuration = time.Minute
 	publicPortalAuthLimit          = 10
 	publicPortalAnonymousLimit     = 120
+	publicPortalClientConfigLimit  = 30
+	publicPortalExportLimit        = 5
 )
 
 type publicPortalSession struct {
@@ -56,10 +58,12 @@ type publicModelStatus struct {
 }
 
 type publicStatusResponse struct {
-	Object    string              `json:"object"`
-	UpdatedAt time.Time           `json:"updated_at"`
-	BaseURL   string              `json:"base_url"`
-	Models    []publicModelStatus `json:"models"`
+	Object            string              `json:"object"`
+	UpdatedAt         time.Time           `json:"updated_at"`
+	BaseURL           string              `json:"base_url"`
+	ClientDownloadURL string              `json:"client_download_url,omitempty"`
+	ClientFallbackURL string              `json:"client_fallback_url,omitempty"`
+	Models            []publicModelStatus `json:"models"`
 }
 
 type publicPortalBalance struct {
@@ -95,6 +99,72 @@ type publicPortalModel struct {
 type publicPortalModelsResponse struct {
 	Object string              `json:"object"`
 	Data   []publicPortalModel `json:"data"`
+}
+
+// portalRequestDefaults 是客户端可以安全展示的请求默认值。nil 表示不向
+// 下游请求注入该参数，让具体模型/上游自行决定；只有 stream 有明确的网关
+// 默认值。把它放进客户端配置，避免客户端凭经验给推理模型塞入不兼容参数。
+type portalRequestDefaults struct {
+	Stream          bool     `json:"stream"`
+	Temperature     *float64 `json:"temperature,omitempty"`
+	TopP            *float64 `json:"top_p,omitempty"`
+	MaxTokens       *int     `json:"max_tokens,omitempty"`
+	ReasoningEffort string   `json:"reasoning_effort,omitempty"`
+}
+
+type portalClientModel struct {
+	ID               string                `json:"id"`
+	Name             string                `json:"name"`
+	Vendor           string                `json:"vendor"`
+	ChatCompletions  string                `json:"chat_completions_url"`
+	SupportsToolCall bool                  `json:"supports_tool_call"`
+	SupportsImages   bool                  `json:"supports_images"`
+	Defaults         portalRequestDefaults `json:"defaults"`
+}
+
+type portalClientAPI struct {
+	Models            string `json:"models"`
+	Usage             string `json:"usage"`
+	ChatCompletions   string `json:"chat_completions"`
+	Responses         string `json:"responses"`
+	AnthropicMessages string `json:"anthropic_messages"`
+}
+
+// portalClientConfigResponse 是给本地客户端导入的配置文件格式。
+// APIKey 只在显式 client-config 请求中返回，普通门户 DTO 永远不带它。
+type portalClientConfigResponse struct {
+	Object       string                      `json:"object"`
+	Version      int                         `json:"version"`
+	GeneratedAt  time.Time                   `json:"generated_at"`
+	BaseURL      string                      `json:"base_url"`
+	APIKey       string                      `json:"api_key"`
+	KeyName      string                      `json:"key_name"`
+	KeyPrefix    string                      `json:"key_prefix"`
+	PointsPerUSD float64                     `json:"points_per_usd"`
+	Balance      publicPortalBalance         `json:"balance"`
+	Usage        *storage.GatewayPortalUsage `json:"usage"`
+	Models       []portalClientModel         `json:"models"`
+	Available    []string                    `json:"available_models"`
+	API          portalClientAPI             `json:"api"`
+	Defaults     portalRequestDefaults       `json:"defaults"`
+}
+
+// workBuddyConfig mirrors the documented ~/.workbuddy/models.json shape.
+// The API key is intentionally only emitted from the explicit export endpoint;
+// it is never part of the normal portal account DTO.
+type workBuddyConfig struct {
+	Models          []workBuddyModel `json:"models"`
+	AvailableModels []string         `json:"availableModels"`
+}
+
+type workBuddyModel struct {
+	ID               string `json:"id"`
+	Name             string `json:"name"`
+	Vendor           string `json:"vendor"`
+	APIKey           string `json:"apiKey"`
+	URL              string `json:"url"`
+	SupportsToolCall bool   `json:"supportsToolCall"`
+	SupportsImages   bool   `json:"supportsImages"`
 }
 
 func (rt *Runtime) publicPortalConfig() config.GatewayConfig {
@@ -156,10 +226,12 @@ func (rt *Runtime) HandlePublicStatus(c *gin.Context) {
 		models = append(models, status)
 	}
 	payload := publicStatusResponse{
-		Object:    "gateway_status",
-		UpdatedAt: now,
-		BaseURL:   cfg.PublicBaseURL,
-		Models:    models,
+		Object:            "gateway_status",
+		UpdatedAt:         now,
+		BaseURL:           cfg.PublicBaseURL,
+		ClientDownloadURL: cfg.PublicClientDownloadURL,
+		ClientFallbackURL: cfg.PublicClientFallbackURL,
+		Models:            models,
 	}
 	rt.publicPortalMu.Lock()
 	rt.publicStatusCache = publicStatusCacheEntry{at: now, payload: payload}
@@ -313,6 +385,182 @@ func (rt *Runtime) HandlePortalModels(c *gin.Context) {
 	c.JSON(http.StatusOK, publicPortalModelsResponse{Object: "list", Data: data})
 }
 
+// HandlePortalClientConfig GET /v1/portal/client-config。
+//
+// 这是本地客户端的导入契约。与只读门户会话不同，它必须再次携带原始
+// API Key，因为响应会写入本机配置文件并包含可调用凭据。响应禁止缓存。
+func (rt *Runtime) HandlePortalClientConfig(c *gin.Context) {
+	if !rt.publicPortalEnabled() {
+		c.Status(http.StatusNotFound)
+		return
+	}
+	if !rt.allowPublicPortalRequest(c, publicPortalClientConfigLimit) {
+		c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{"error": "too many requests"})
+		return
+	}
+	rawKey := portalRawAPIKey(c)
+	if rawKey == "" {
+		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "api key required for client config"})
+		return
+	}
+	auth, err := rt.authenticatePortal(c)
+	if err != nil || auth == nil || auth.Key == nil || auth.Group == nil {
+		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "portal authentication required"})
+		return
+	}
+	if HashAPIKey(rawKey) != auth.Key.KeyHash {
+		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "portal authentication required"})
+		return
+	}
+
+	baseURL := strings.TrimRight(strings.TrimSpace(rt.publicPortalConfig().PublicBaseURL), "/")
+	if baseURL == "" {
+		c.AbortWithStatusJSON(http.StatusConflict, gin.H{"error": "public api base url is not configured"})
+		return
+	}
+	items := rt.portalModelItemsForGroup(auth.Group)
+	if len(items) == 0 {
+		c.AbortWithStatusJSON(http.StatusConflict, gin.H{"error": "no models are configured for this gateway group"})
+		return
+	}
+
+	to := time.Now()
+	from := to.Add(-publicPortalUsageLookback)
+	usage, err := rt.Usage.PortalUsage(auth.Key.ID, from, to, 50)
+	if err != nil {
+		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": "usage temporarily unavailable"})
+		return
+	}
+	cfg := rt.publicPortalConfig()
+	defaults := portalRequestDefaults{Stream: false}
+	models := make([]portalClientModel, 0, len(items))
+	available := make([]string, 0, len(items))
+	for _, item := range items {
+		id := strings.TrimSpace(item.ID)
+		if id == "" {
+			continue
+		}
+		models = append(models, portalClientModel{
+			ID:               id,
+			Name:             id,
+			Vendor:           "UpstreamOps",
+			ChatCompletions:  baseURL + "/v1/chat/completions",
+			SupportsToolCall: true,
+			SupportsImages:   item.VisionEnabled,
+			Defaults:         defaults,
+		})
+		available = append(available, id)
+	}
+	if len(models) == 0 {
+		c.AbortWithStatusJSON(http.StatusConflict, gin.H{"error": "no models are configured for this gateway group"})
+		return
+	}
+
+	payload := portalClientConfigResponse{
+		Object:       "upstream_ops_client_config",
+		Version:      1,
+		GeneratedAt:  to,
+		BaseURL:      baseURL,
+		APIKey:       rawKey,
+		KeyName:      auth.Key.Name,
+		KeyPrefix:    auth.Key.KeyPrefix,
+		PointsPerUSD: cfg.PointsPerUSD,
+		Balance:      makePortalBalance(auth.Key, cfg.PointsPerUSD),
+		Usage:        usage,
+		Models:       models,
+		Available:    available,
+		API: portalClientAPI{
+			Models:            baseURL + "/v1/models",
+			Usage:             baseURL + "/v1/usage",
+			ChatCompletions:   baseURL + "/v1/chat/completions",
+			Responses:         baseURL + "/v1/responses",
+			AnthropicMessages: baseURL + "/v1/messages",
+		},
+		Defaults: defaults,
+	}
+	c.Header("Cache-Control", "no-store")
+	c.Header("Pragma", "no-cache")
+	c.Header("X-Content-Type-Options", "nosniff")
+	c.Header("Content-Disposition", `attachment; filename="upstreamops-client-profile.json"`)
+	c.JSON(http.StatusOK, payload)
+}
+
+// HandlePortalWorkBuddy POST /v1/portal/workbuddy。
+//
+// WorkBuddy reads custom models from ~/.workbuddy/models.json; it has no
+// stable remote-import API. Generate that file on demand, but require the
+// caller to send the raw key again. A stolen HttpOnly portal session therefore
+// cannot be exchanged for the gateway key without re-authentication.
+func (rt *Runtime) HandlePortalWorkBuddy(c *gin.Context) {
+	if !rt.publicPortalEnabled() {
+		c.Status(http.StatusNotFound)
+		return
+	}
+	if !rt.allowPublicPortalRequest(c, publicPortalExportLimit) {
+		c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{"error": "too many requests"})
+		return
+	}
+
+	key, group, err := rt.portalAuthenticatedKey(c)
+	if err != nil || key == nil || group == nil || group.Status != storage.GatewayGroupStatusActive {
+		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "portal authentication required"})
+		return
+	}
+	rawKey := portalRawAPIKey(c)
+	if rawKey == "" {
+		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "api key required for export"})
+		return
+	}
+	// portalAuthenticatedKey already checked the hash. Keep this comparison
+	// explicit so future auth changes cannot accidentally export another key.
+	if HashAPIKey(rawKey) != key.KeyHash {
+		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "portal authentication required"})
+		return
+	}
+
+	baseURL := strings.TrimRight(strings.TrimSpace(rt.publicPortalConfig().PublicBaseURL), "/")
+	if baseURL == "" {
+		c.AbortWithStatusJSON(http.StatusConflict, gin.H{"error": "public api base url is not configured"})
+		return
+	}
+	items := rt.portalModelItemsForGroup(group)
+	if len(items) == 0 {
+		c.AbortWithStatusJSON(http.StatusConflict, gin.H{"error": "no models are configured for this gateway group"})
+		return
+	}
+
+	models := make([]workBuddyModel, 0, len(items))
+	available := make([]string, 0, len(items))
+	for _, item := range items {
+		id := strings.TrimSpace(item.ID)
+		if id == "" {
+			continue
+		}
+		models = append(models, workBuddyModel{
+			ID:               id,
+			Name:             id,
+			Vendor:           "UpstreamOps",
+			APIKey:           rawKey,
+			URL:              baseURL + "/v1/chat/completions",
+			SupportsToolCall: true,
+			SupportsImages:   item.VisionEnabled,
+		})
+		available = append(available, id)
+	}
+	if len(models) == 0 {
+		c.AbortWithStatusJSON(http.StatusConflict, gin.H{"error": "no models are configured for this gateway group"})
+		return
+	}
+
+	// This response contains a live credential by design. Prevent browser,
+	// intermediary, and content-sniffing caches from retaining it.
+	c.Header("Cache-Control", "no-store")
+	c.Header("Pragma", "no-cache")
+	c.Header("X-Content-Type-Options", "nosniff")
+	c.Header("Content-Disposition", `attachment; filename="models.json"`)
+	c.JSON(http.StatusOK, workBuddyConfig{Models: models, AvailableModels: available})
+}
+
 func makePortalBalance(key *storage.GatewayKey, pointsPerUSD float64) publicPortalBalance {
 	if pointsPerUSD <= 0 {
 		pointsPerUSD = config.DefaultGatewayPointsPerUSD
@@ -405,11 +653,7 @@ func portalRawAPIKey(c *gin.Context) string {
 }
 
 func (rt *Runtime) portalModelsForGroup(group *storage.GatewayGroup) ([]string, error) {
-	if group == nil {
-		return []string{}, nil
-	}
-	// 只用已存储的组模型，绝不调用上游 /v1/models；门户查询不能造成额外探测成本。
-	items := rt.ParseModelsJSON(group.ModelsJSON)
+	items := rt.portalModelItemsForGroup(group)
 	seen := make(map[string]struct{}, len(items))
 	models := make([]string, 0, len(items))
 	for _, item := range items {
@@ -425,6 +669,31 @@ func (rt *Runtime) portalModelsForGroup(group *storage.GatewayGroup) ([]string, 
 	}
 	sort.Strings(models)
 	return models, nil
+}
+
+// portalModelItemsForGroup returns the same saved, client-visible model list
+// used by the portal model test, while retaining capability flags for exports.
+func (rt *Runtime) portalModelItemsForGroup(group *storage.GatewayGroup) []ModelListItem {
+	if group == nil {
+		return []ModelListItem{}
+	}
+	items := rt.ParseModelsJSON(group.ModelsJSON)
+	seen := make(map[string]struct{}, len(items))
+	out := make([]ModelListItem, 0, len(items))
+	for _, item := range items {
+		name := strings.TrimSpace(item.ID)
+		if name == "" {
+			continue
+		}
+		if _, ok := seen[name]; ok {
+			continue
+		}
+		seen[name] = struct{}{}
+		item.ID = name
+		out = append(out, item)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
 }
 
 func (rt *Runtime) allowPublicPortalRequest(c *gin.Context, limit int) bool {

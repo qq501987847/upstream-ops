@@ -226,6 +226,16 @@ export function ModelTestDialog({
                                     上游 {tr.upstream_model}
                                   </div>
                                 ) : null}
+                                {tr?.upstream_url ? (
+                                  <div className="break-all text-[11px] text-muted-foreground">
+                                    实际请求 {tr.upstream_url}
+                                  </div>
+                                ) : null}
+                                {tr?.request_id ? (
+                                  <div className="break-all font-mono text-[10px] text-muted-foreground">
+                                    Request ID {tr.request_id}
+                                  </div>
+                                ) : null}
                               </div>
                               <Button
                                 size="sm"

@@ -210,6 +210,10 @@ type GatewayConfig struct {
 	PublicModels []string `mapstructure:"publicModels" yaml:"publicModels" json:"publicModels"`
 	// PublicBaseURL 是展示给 API Key 持有者的公开调用地址。为空时门户提示管理员设置。
 	PublicBaseURL string `mapstructure:"publicBaseURL" yaml:"publicBaseURL" json:"publicBaseURL"`
+	// PublicClientDownloadURL 是门户展示的桌面客户端下载页或安装包地址。
+	PublicClientDownloadURL string `mapstructure:"publicClientDownloadURL" yaml:"publicClientDownloadURL" json:"publicClientDownloadURL"`
+	// PublicClientFallbackURL 是门户展示的桌面客户端备用下载地址，通常指向 GitHub Release。
+	PublicClientFallbackURL string `mapstructure:"publicClientFallbackURL" yaml:"publicClientFallbackURL" json:"publicClientFallbackURL"`
 	// PointsPerUSD 是展示折算比例：1 USD = N 积分。不是独立的储值账本。
 	PointsPerUSD float64 `mapstructure:"pointsPerUSD" yaml:"pointsPerUSD" json:"pointsPerUSD"`
 }
@@ -274,6 +278,8 @@ func (g GatewayConfig) WithDefaults() GatewayConfig {
 	}
 	g.PublicModels = models
 	g.PublicBaseURL = strings.TrimRight(strings.TrimSpace(g.PublicBaseURL), "/")
+	g.PublicClientDownloadURL = strings.TrimSpace(g.PublicClientDownloadURL)
+	g.PublicClientFallbackURL = strings.TrimSpace(g.PublicClientFallbackURL)
 	return g
 }
 
@@ -287,6 +293,18 @@ func (c Config) ValidatePublicPortal() error {
 		parsed, err := url.Parse(baseURL)
 		if err != nil || parsed.Host == "" || (!strings.EqualFold(parsed.Scheme, "http") && !strings.EqualFold(parsed.Scheme, "https")) || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
 			return fmt.Errorf("gateway.publicBaseURL must be an absolute http(s) URL without credentials, query, or fragment")
+		}
+	}
+	if downloadURL := c.Gateway.WithDefaults().PublicClientDownloadURL; downloadURL != "" {
+		parsed, err := url.Parse(downloadURL)
+		if err != nil || parsed.Host == "" || (!strings.EqualFold(parsed.Scheme, "http") && !strings.EqualFold(parsed.Scheme, "https")) || parsed.User != nil {
+			return fmt.Errorf("gateway.publicClientDownloadURL must be an absolute http(s) URL without credentials")
+		}
+	}
+	if fallbackURL := c.Gateway.WithDefaults().PublicClientFallbackURL; fallbackURL != "" {
+		parsed, err := url.Parse(fallbackURL)
+		if err != nil || parsed.Host == "" || (!strings.EqualFold(parsed.Scheme, "http") && !strings.EqualFold(parsed.Scheme, "https")) || parsed.User != nil {
+			return fmt.Errorf("gateway.publicClientFallbackURL must be an absolute http(s) URL without credentials")
 		}
 	}
 	return nil
@@ -492,6 +510,8 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("gateway.publicPortalEnabled", false)
 	v.SetDefault("gateway.publicModels", []string{})
 	v.SetDefault("gateway.publicBaseURL", "")
+	v.SetDefault("gateway.publicClientDownloadURL", "")
+	v.SetDefault("gateway.publicClientFallbackURL", "")
 	v.SetDefault("gateway.pointsPerUSD", DefaultGatewayPointsPerUSD)
 	v.SetDefault("auth.username", "admin")
 	v.SetDefault("auth.sessionTTLHours", 168) // 7 天

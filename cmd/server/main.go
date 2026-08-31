@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -131,6 +133,11 @@ func main() {
 	channelSvc.UpdateUpstreamConfig(cfg.Upstream)
 	gatewaySvc := gateway.NewService(gatewayGroups, gatewayKeys, gatewayRoutes, gatewayUsage, modelPrices, channels, channelSvc, cipher, log)
 	gatewaySvc.SetProviders(gatewayProviders)
+	clientDownloadDir := strings.TrimSpace(os.Getenv(gateway.ClientDownloadDirEnv))
+	if clientDownloadDir == "" {
+		clientDownloadDir = filepath.Join(filepath.Dir(resolvedConfigPath), "client-downloads")
+	}
+	gatewaySvc.SetClientDownloadDir(clientDownloadDir)
 	gatewaySvc.UpdateProxyConfig(cfg.Proxy)
 	gatewaySvc.UpdateUpstreamConfig(cfg.Upstream)
 	gatewaySvc.UpdateGatewayConfig(cfg.Gateway)

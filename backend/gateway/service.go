@@ -60,6 +60,8 @@ type Service struct {
 	proxyConfig config.ProxyConfig
 	upstream    config.UpstreamConfig
 	gatewayCfg  config.GatewayConfig
+	// clientDownloadDir 是服务器本地安装包目录，只能通过启动组装设置。
+	clientDownloadDir string
 
 	modelsCacheMu sync.Mutex
 	modelsCache   map[uint]modelsCacheEntry // keyed by group id

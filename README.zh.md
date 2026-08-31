@@ -327,7 +327,7 @@ IMAGE_TAG=pure
 生产环境建议锁定具体版本，例如：
 
 ```env
-IMAGE_TAG=v0.0.7
+IMAGE_TAG=v0.0.10
 ```
 
 ## MySQL 部署
@@ -483,6 +483,8 @@ gateway:
   publicPortalEnabled: false
   publicModels: [] # 匿名状态页允许展示的模型 ID
   publicBaseURL: "" # 可选：展示给 API Key 持有者的公网 Base URL
+  publicClientDownloadURL: "" # 可选：本站桌面客户端下载页
+  publicClientFallbackURL: "" # 可选：备用下载，通常为 GitHub Releases
   pointsPerUSD: 10000 # 仅展示折算：1 USD = N 积分
 ```
 
@@ -497,6 +499,8 @@ gateway:
 - `gateway.publicPortalEnabled`：开启匿名模型状态页和 API Key 持有者自助门户；必须同时开启 `auth.enabled=true`，否则服务会拒绝保存/应用/启动该组合，避免管理面裸露。
 - `gateway.publicModels`：允许匿名状态页显示的模型 ID 白名单；状态来自已有真实请求的被动聚合，不会新增探测。
 - `gateway.publicBaseURL`：可选的公网 API Base URL，会在持有者门户中用于一键复制；必须是完整 `http(s)` 地址。留空时门户会提示持有者联系管理员设置。
+- `gateway.publicClientDownloadURL`：本站桌面客户端主下载地址；自托管时指向本服务的 `/downloads/upstreamops-client`。
+- `gateway.publicClientFallbackURL`：可选的备用下载地址，通常填写自己仓库的 GitHub Releases 页面。
 - `gateway.pointsPerUSD`：积分展示兑换比例。真实网关配额和扣费仍以 USD 的 `quota / quota_used` 为准；改比例会同步重算展示积分，不是独立储值账本。
 - `proxy.enabled=false` 时，即使上游渠道、通知渠道或验证码服务开启 `proxy_enabled`，也不会走代理。
 
@@ -899,6 +903,8 @@ x-api-key: sk-...
 | 持有者会话 | `POST` / `DELETE /v1/portal/session`（Key 仅放 `Authorization` 或 `X-API-Key` 请求头） |
 | 持有者查询 | `GET /v1/portal/account`（短期 HttpOnly 会话或 Key 请求头） |
 | 持有者模型测试 | `GET /v1/portal/models`（短期 HttpOnly 会话或 Key 请求头；读取已保存的分组目录，不发起上游探测） |
+| 桌面客户端配置 | `GET /v1/portal/client-config`（必须再次携带原始 Key；返回含凭据且禁止缓存的 JSON） |
+| WorkBuddy 配置 | `POST /v1/portal/workbuddy`（必须携带原始 Key；返回官方 `models.json` 结构） |
 
 流式：请求体 `stream: true`（或等价字段）时走 SSE；Chat 流式会尽量强制 `stream_options.include_usage` 以便末帧统计 usage。
 
@@ -909,6 +915,7 @@ x-api-key: sk-...
 - `/status`：匿名模型状态页，仅展示 `gateway.publicModels` 白名单中的模型、四态（可用/降级/不可用/待确认）、延迟区间与最近观测时间。
 - `/portal`：API Key 持有者输入自己的 Key 后，服务端签发 8 小时 HttpOnly 只读会话；可查看当前汇率下的积分余额、累计消耗、按模型汇总和最近 50 条脱敏记录。
 - 门户中的“测试获取模型”调用 `GET /v1/portal/models`，返回当前 Key 所属分组已保存目录的 OpenAI `list` 格式；不会因为点击测试而主动探测上游 `/v1/models`。
+- 门户中的客户端配置导出会要求再次提供原始 Key；响应包含可调用凭据并设置 `Cache-Control: no-store`，仅凭 HttpOnly 门户 Cookie 无法导出。
 
 门户页面不会把 Key 放入 URL、浏览器历史或 localStorage。程序化查询可直接调用：
 
@@ -920,6 +927,23 @@ curl -s https://gateway.example.com/v1/portal/account \
 `/v1/portal/account` 和兼容的 `/v1/usage` 都只返回安全 DTO：不包含上游 URL、渠道/Provider、路由、IP、User-Agent、请求内容或上游错误正文。被管理员停用或所属组失效的 Key 会立即失去门户访问权限；**额度用尽但仍 active 的 Key 可以查询余额为 0**。
 
 为避免把“积分”误认为独立储值系统，第一版只用它作为 USD 配额的展示单位：`1 USD = pointsPerUSD`。管理员修改比例时，历史消耗和当前余额的积分显示会一同变化。
+
+### UpstreamOps Client 与 WorkBuddy
+
+Rust + Tauri 2 桌面客户端位于 `clients/workbuddy-agent`。用户可输入 Base URL 与 API Key，或导入门户下载的 JSON profile，在本机刷新积分余额、累计/近 24 小时请求数、当前 Key 可见模型、匿名模型状态、视觉能力和保守的请求默认值。
+
+“导入 WorkBuddy”会把当前模型合并到 `~/.workbuddy/models.json`（Windows 为 `%USERPROFILE%\\.workbuddy\\models.json`），保留无关模型和未知字段，并在覆盖前生成 `models.json.bak-<时间戳>`。WorkBuddy 的自定义模型格式目前只消费 OpenAI 兼容 Chat Completions，因此客户端写入完整的 `<Base URL>/v1/chat/completions`；Responses、Anthropic 与 Gemini 仍供直接支持这些协议的客户端调用。
+
+版本 tag 会通过 `Build Desktop Client` GitHub Actions 同时构建 Linux AppImage 和 Windows NSIS 安装包。更详细的开发、打包与凭据安全说明见 `clients/workbuddy-agent/README.md`。
+
+本站下载只允许下列两个固定文件名，并支持 HTTP Range 断点续传：
+
+```text
+<配置文件目录>/client-downloads/UpstreamOps-Client-linux-amd64.AppImage
+<配置文件目录>/client-downloads/UpstreamOps-Client-windows-x64-setup.exe
+```
+
+可用 `UPSTREAM_OPS_CLIENT_DOWNLOAD_DIR` 覆盖目录。安装包保存在运行数据卷中，不提交进 Git；门户可以同时显示“本站下载”和“GitHub 备用”。
 
 ### 请求处理流程（简述）
 
@@ -1109,6 +1133,8 @@ curl -sN http://127.0.0.1:8080/v1/responses \
 | `publicPortalEnabled` | false | 启用 `/status`、`/portal` 与门户 API；要求 `auth.enabled=true` |
 | `publicModels` | `[]` | 匿名状态页公开模型白名单 |
 | `publicBaseURL` | `""` | 展示给 API Key 持有者的可选公网 API Base URL |
+| `publicClientDownloadURL` | `""` | 门户中的本站桌面客户端主下载地址 |
+| `publicClientFallbackURL` | `""` | 门户中的备用下载地址，通常为 GitHub Releases |
 | `pointsPerUSD` | 10000 | 对外积分展示比例（1 USD = N 积分，不改真实 USD 扣费） |
 
 注意：`upstream.timeoutSeconds` 主要影响**监控侧**访问上游站点（登录、同步等）；网关转发超时看 `gateway.forwardTimeoutSeconds`。两者不要混用。

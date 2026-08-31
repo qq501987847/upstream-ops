@@ -13,6 +13,8 @@ func endpointsPayload() gin.H {
 	return gin.H{
 		"message": "UpstreamOps Gateway",
 		"endpoints": []string{
+			"GET  /downloads/upstreamops-client",
+			"GET  /downloads/upstreamops-client/:artifact",
 			// OpenAI Chat
 			"POST /v1/chat/completions",
 			"POST /chat/completions",
@@ -35,6 +37,8 @@ func endpointsPayload() gin.H {
 			"DELETE /v1/portal/session",
 			"GET  /v1/portal/account",
 			"GET  /v1/portal/models",
+			"GET  /v1/portal/client-config",
+			"POST /v1/portal/workbuddy",
 			// Embeddings / Images / Videos / Alpha
 			"POST /v1/embeddings",
 			"POST /embeddings",
@@ -82,6 +86,12 @@ func RegisterPublicWithoutRoot(r *gin.Engine, s *Service) {
 }
 
 func registerAllGatewayRoutes(r *gin.Engine, s *Service) {
+	// 本站客户端安装包。文件名由 handler 白名单约束，目录不对外暴露。
+	r.GET("/downloads/upstreamops-client", s.HandleClientDownloadIndex)
+	r.HEAD("/downloads/upstreamops-client", s.HandleClientDownloadIndex)
+	r.GET("/downloads/upstreamops-client/:artifact", s.HandleClientDownloadArtifact)
+	r.HEAD("/downloads/upstreamops-client/:artifact", s.HandleClientDownloadArtifact)
+
 	// ---------- /v1 ----------
 	v1 := r.Group("/v1")
 	{
@@ -91,6 +101,8 @@ func registerAllGatewayRoutes(r *gin.Engine, s *Service) {
 		v1.DELETE("/portal/session", s.HandlePortalSessionLogout)
 		v1.GET("/portal/account", s.HandlePortalAccount)
 		v1.GET("/portal/models", s.HandlePortalModels)
+		v1.GET("/portal/client-config", s.HandlePortalClientConfig)
+		v1.POST("/portal/workbuddy", s.HandlePortalWorkBuddy)
 
 		// Models / Usage
 		v1.GET("/models", s.HandleModels)

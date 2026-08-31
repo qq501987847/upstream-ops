@@ -525,6 +525,7 @@ function billingModeClass(mode?: string | null) {
 
 function requestTypeLabel(u: GatewayUsageLog) {
   if (u.stream || u.request_type === 2) return "流式"
+  if (u.request_type === 3) return "模型测试"
   if (u.request_type === 1) return "同步"
   return "同步"
 }
@@ -532,6 +533,9 @@ function requestTypeLabel(u: GatewayUsageLog) {
 function requestTypeClass(u: GatewayUsageLog) {
   if (u.stream || u.request_type === 2) {
     return "bg-cyan-100 text-cyan-800 dark:bg-cyan-900/40 dark:text-cyan-200"
+  }
+  if (u.request_type === 3) {
+    return "bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-200"
   }
   return "bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-200"
 }

@@ -74,6 +74,8 @@ const defaultGatewayConfig: SystemGatewayConfig = {
   publicPortalEnabled: false,
   publicModels: [],
   publicBaseURL: "",
+  publicClientDownloadURL: "",
+  publicClientFallbackURL: "",
   pointsPerUSD: 10000,
 };
 
@@ -1299,6 +1301,56 @@ export default function SettingsPage() {
                             gateway: {
                               ...(prev.gateway ?? defaultGatewayConfig),
                               publicBaseURL: e.target.value,
+                            },
+                          }
+                        : prev,
+                    )
+                  }
+                />
+              </Field>
+
+              <Field
+                label="本站客户端下载 URL"
+                description="主下载入口，建议填写部署在自有域名下的 /downloads/upstreamops-client；留空时不显示本站下载。"
+              >
+                <Input
+                  type="url"
+                  inputMode="url"
+                  placeholder="https://example.com/downloads/upstreamops-client"
+                  value={form.gateway?.publicClientDownloadURL ?? defaultGatewayConfig.publicClientDownloadURL}
+                  onChange={(e) =>
+                    setForm((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            gateway: {
+                              ...(prev.gateway ?? defaultGatewayConfig),
+                              publicClientDownloadURL: e.target.value,
+                            },
+                          }
+                        : prev,
+                    )
+                  }
+                />
+              </Field>
+
+              <Field
+                label="GitHub 备用下载 URL"
+                description="本站下载不可达时的备用入口，建议填写自己仓库的 Releases/latest 页面；留空时不显示备用下载。"
+              >
+                <Input
+                  type="url"
+                  inputMode="url"
+                  placeholder="https://github.com/your-name/upstream-ops/releases/latest"
+                  value={form.gateway?.publicClientFallbackURL ?? defaultGatewayConfig.publicClientFallbackURL}
+                  onChange={(e) =>
+                    setForm((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            gateway: {
+                              ...(prev.gateway ?? defaultGatewayConfig),
+                              publicClientFallbackURL: e.target.value,
                             },
                           }
                         : prev,

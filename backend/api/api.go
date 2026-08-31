@@ -143,7 +143,8 @@ func registerFrontend(r *gin.Engine, dist fs.FS) {
 		// 永远不让 SPA fallback 覆盖 API / 健康检查 / 公开转发路径。
 		// /gateway 是前端管理页，必须允许 SPA fallback。
 		if strings.HasPrefix(path, "/api/") || path == "/healthz" ||
-			strings.HasPrefix(path, "/v1/") || path == "/v1" {
+			strings.HasPrefix(path, "/v1/") || path == "/v1" ||
+			strings.HasPrefix(path, "/downloads/") || path == "/downloads" {
 			c.AbortWithStatus(http.StatusNotFound)
 			return
 		}

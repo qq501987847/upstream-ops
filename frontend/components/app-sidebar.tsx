@@ -148,7 +148,7 @@ export function AppSidebar() {
                 </button>
                 {updateAvailable ? (
                   <a
-                    href={updateURL || "https://github.com/bejix/upstream-ops"}
+                    href={updateURL || "https://github.com/qq501987847/upstream-ops"}
                     target="_blank"
                     rel="noopener noreferrer"
                     className="ml-1.5 font-medium text-emerald-600 underline-offset-2 hover:text-emerald-700 hover:underline"
@@ -212,7 +212,7 @@ export function AppSidebar() {
           <SidebarMenuItem>
             <SidebarMenuButton asChild tooltip="GitHub 仓库">
               <a
-                href="https://github.com/bejix/upstream-ops"
+                href="https://github.com/qq501987847/upstream-ops"
                 target="_blank"
                 rel="noopener noreferrer"
               >

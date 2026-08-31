@@ -24,7 +24,7 @@ func newPublicPortalTestService(t *testing.T) (*Service, *storage.GatewayKey, st
 		Name:              "portal-group",
 		Status:            storage.GatewayGroupStatusActive,
 		ModelsMode:        storage.GatewayModelsModeManual,
-		ModelsJSON:        `[{"id":"visible"},{"id":"private-for-key"}]`,
+		ModelsJSON:        `[{"id":"visible","vision_enabled":true},{"id":"private-for-key"}]`,
 		RateSortDirection: "asc",
 	}
 	if err := groups.Create(group); err != nil {
@@ -66,10 +66,12 @@ func newPublicPortalTestService(t *testing.T) (*Service, *storage.GatewayKey, st
 
 	svc := NewService(groups, keys, storage.NewGatewayRoutes(db), usage, nil, nil, nil, nil, nil)
 	svc.UpdateGatewayConfig(config.GatewayConfig{
-		PublicPortalEnabled: true,
-		PublicModels:        []string{"visible", "failing", "unknown"},
-		PublicBaseURL:       "https://gateway.example.com/",
-		PointsPerUSD:        10_000,
+		PublicPortalEnabled:     true,
+		PublicModels:            []string{"visible", "failing", "unknown"},
+		PublicBaseURL:           "https://gateway.example.com/",
+		PublicClientDownloadURL: "https://downloads.example.com/upstreamops-client",
+		PublicClientFallbackURL: "https://github.com/example/upstream-ops/releases/latest",
+		PointsPerUSD:            10_000,
 	})
 	return svc, key, plainKey
 }
@@ -99,6 +101,12 @@ func TestPublicPortalStatusIsPassiveAndDoesNotLeakInternals(t *testing.T) {
 	}
 	if payload.BaseURL != "https://gateway.example.com" {
 		t.Fatalf("base URL = %q", payload.BaseURL)
+	}
+	if payload.ClientDownloadURL != "https://downloads.example.com/upstreamops-client" {
+		t.Fatalf("client download URL = %q", payload.ClientDownloadURL)
+	}
+	if payload.ClientFallbackURL != "https://github.com/example/upstream-ops/releases/latest" {
+		t.Fatalf("client fallback URL = %q", payload.ClientFallbackURL)
 	}
 	got := map[string]publicModelStatus{}
 	for _, item := range payload.Models {
@@ -243,6 +251,121 @@ func TestPublicPortalQuotaExhaustedKeyCanReadOwnSanitizedUsage(t *testing.T) {
 	r.ServeHTTP(disabledRec, disabledReq)
 	if disabledRec.Code != http.StatusUnauthorized {
 		t.Fatalf("disabled key should revoke session: status=%d body=%s", disabledRec.Code, disabledRec.Body.String())
+	}
+}
+
+func TestPublicPortalClientConfigContainsBootstrapDataAndNoCache(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	svc, _, plainKey := newPublicPortalTestService(t)
+	r := gin.New()
+	RegisterPublicWithoutRoot(r, svc)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/v1/portal/client-config", nil)
+	req.Header.Set("Authorization", "Bearer "+plainKey)
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("client config status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("cache-control=%q", got)
+	}
+	if got := rec.Header().Get("Content-Disposition"); !strings.Contains(got, "upstreamops-client-profile.json") {
+		t.Fatalf("content-disposition=%q", got)
+	}
+	var payload portalClientConfigResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode client config: %v", err)
+	}
+	if payload.Object != "upstream_ops_client_config" || payload.Version != 1 {
+		t.Fatalf("identity=%#v", payload)
+	}
+	if payload.APIKey != plainKey || payload.BaseURL != "https://gateway.example.com" {
+		t.Fatalf("bootstrap credentials/url=%#v", payload)
+	}
+	if payload.API.ChatCompletions != "https://gateway.example.com/v1/chat/completions" ||
+		payload.API.Models != "https://gateway.example.com/v1/models" {
+		t.Fatalf("api endpoints=%#v", payload.API)
+	}
+	if payload.Defaults.Stream || payload.Defaults.Temperature != nil {
+		t.Fatalf("unsafe request defaults=%#v", payload.Defaults)
+	}
+	if len(payload.Models) != 2 || payload.Models[1].ID != "visible" || !payload.Models[1].SupportsImages {
+		t.Fatalf("models=%#v", payload.Models)
+	}
+	if payload.Usage == nil || payload.Usage.Summary.TotalRequests != 2 || payload.Balance.RemainingPoints == nil {
+		t.Fatalf("account snapshot=%#v", payload)
+	}
+
+	// A portal cookie alone cannot be exchanged for a credential-bearing profile.
+	loginRec := httptest.NewRecorder()
+	loginReq := httptest.NewRequest(http.MethodPost, "/v1/portal/session", nil)
+	loginReq.Header.Set("Authorization", "Bearer "+plainKey)
+	r.ServeHTTP(loginRec, loginReq)
+	if loginRec.Code != http.StatusOK {
+		t.Fatalf("session status=%d body=%s", loginRec.Code, loginRec.Body.String())
+	}
+	cookieOnly := httptest.NewRecorder()
+	cookieReq := httptest.NewRequest(http.MethodGet, "/v1/portal/client-config", nil)
+	cookieReq.AddCookie(loginRec.Result().Cookies()[0])
+	r.ServeHTTP(cookieOnly, cookieReq)
+	if cookieOnly.Code != http.StatusUnauthorized || strings.Contains(cookieOnly.Body.String(), plainKey) {
+		t.Fatalf("cookie-only export should be rejected: status=%d body=%s", cookieOnly.Code, cookieOnly.Body.String())
+	}
+}
+
+func TestPublicPortalClientConfigRequiresBaseURL(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	svc, _, plainKey := newPublicPortalTestService(t)
+	svc.UpdateGatewayConfig(config.GatewayConfig{PublicPortalEnabled: true, PointsPerUSD: 10_000})
+	r := gin.New()
+	RegisterPublicWithoutRoot(r, svc)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/v1/portal/client-config", nil)
+	req.Header.Set("X-API-Key", plainKey)
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "base url") {
+		t.Fatalf("missing base URL status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestPublicPortalWorkBuddyExportMatchesDocumentedShape(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	svc, _, plainKey := newPublicPortalTestService(t)
+	r := gin.New()
+	RegisterPublicWithoutRoot(r, svc)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/portal/workbuddy", nil)
+	req.Header.Set("Authorization", "Bearer "+plainKey)
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("workbuddy status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("cache-control=%q", got)
+	}
+	if got := rec.Header().Get("Content-Disposition"); !strings.Contains(got, "models.json") {
+		t.Fatalf("content-disposition=%q", got)
+	}
+	var payload workBuddyConfig
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode workbuddy config: %v", err)
+	}
+	if len(payload.Models) != 2 || len(payload.AvailableModels) != 2 {
+		t.Fatalf("workbuddy models=%#v", payload)
+	}
+	if payload.Models[0].APIKey != plainKey || payload.Models[0].URL != "https://gateway.example.com/v1/chat/completions" {
+		t.Fatalf("workbuddy connection=%#v", payload.Models[0])
+	}
+	if !payload.Models[1].SupportsImages || !payload.Models[1].SupportsToolCall {
+		t.Fatalf("workbuddy capabilities=%#v", payload.Models[1])
+	}
+
+	missingKey := httptest.NewRecorder()
+	r.ServeHTTP(missingKey, httptest.NewRequest(http.MethodPost, "/v1/portal/workbuddy", nil))
+	if missingKey.Code != http.StatusUnauthorized || strings.Contains(missingKey.Body.String(), plainKey) {
+		t.Fatalf("credential-less export status=%d body=%s", missingKey.Code, missingKey.Body.String())
 	}
 }
 

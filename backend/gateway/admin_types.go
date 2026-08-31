@@ -266,7 +266,10 @@ type ModelTestResult struct {
 	Label             string `json:"label"` // 渠道-分组 或 直连渠道名
 	RequestedModel    string `json:"requested_model"`
 	UpstreamModel     string `json:"upstream_model"`
+	ModelMappingChain string `json:"model_mapping_chain,omitempty"`
 	UpstreamPath      string `json:"upstream_path,omitempty"`
+	UpstreamURL       string `json:"upstream_url,omitempty"`
+	RequestID         string `json:"request_id,omitempty"`
 	OK                bool   `json:"ok"`
 	StatusCode        int    `json:"status_code"`
 	LatencyMS         int64  `json:"latency_ms"`
